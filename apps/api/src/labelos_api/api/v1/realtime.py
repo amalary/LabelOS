@@ -70,24 +70,20 @@ async def organization_events(
                 "user_id": str(context.user.id),
             },
         )
-        yield _sse(
-            "connected",
-            {"channel": realtime_channel(organization_id), "cursor": cursor},
-        )
-
         try:
+            yield _sse(
+                "connected",
+                {"channel": realtime_channel(organization_id), "cursor": cursor},
+            )
             while True:
                 events = await list_events_after(
                     session,
                     organization_id=organization_id,
                     after_event_id=cursor,
                 )
-                for event in events:
-                    cursor = event.id
-                    yield _sse("message", event.model_dump(mode="json"))
-
                 loops_since_membership_check += 1
                 loops_since_keepalive += 1
+                has_membership = True
                 if (
                     loops_since_membership_check * POLL_INTERVAL_SECONDS
                     >= MEMBERSHIP_RECHECK_SECONDS
@@ -97,13 +93,20 @@ async def organization_events(
                         context,
                         organization_id,
                     )
-                    if not has_membership:
-                        yield _sse(
-                            "membership_revoked",
-                            {"organization_id": str(organization_id)},
-                        )
-                        break
                     loops_since_membership_check = 0
+
+                # End the read transaction before yielding to a slow client or
+                # sleeping. Otherwise every open stream pins a pool connection.
+                await session.commit()
+                if not has_membership:
+                    yield _sse(
+                        "membership_revoked",
+                        {"organization_id": str(organization_id)},
+                    )
+                    break
+                for event in events:
+                    cursor = event.id
+                    yield _sse("message", event.model_dump(mode="json"))
 
                 if loops_since_keepalive * POLL_INTERVAL_SECONDS >= KEEPALIVE_SECONDS:
                     yield ": keepalive\n\n"
