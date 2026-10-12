@@ -40,6 +40,7 @@ from labelos_api.governance import (
     SourceRegistration,
     TransformationCreate,
     VersionCreate,
+    VersionTransition,
     documentation_issues,
     validate_production,
 )
@@ -183,6 +184,19 @@ class GovernanceService:
     async def create_version(self, dataset_id: UUID, payload: VersionCreate):
         await self.authorize(write=True)
         await self._load(Dataset, dataset_id, lock=True)
+        if await self.session.scalar(
+            select(DatasetVersion.id).where(
+                DatasetVersion.dataset_id == dataset_id,
+                DatasetVersion.version_key == payload.version_key,
+            )
+        ):
+            raise GovernanceConflict("Version key already exists")
+        if payload.parent_version_id:
+            parent = await self._load(DatasetVersion, payload.parent_version_id)
+            if parent.dataset_id != dataset_id or parent.state == "draft":
+                raise GovernanceError(
+                    "Parent must be a finalized version of this dataset"
+                )
         version = DatasetVersion(
             organization_id=self.workspace_id,
             dataset_id=dataset_id,
@@ -190,6 +204,38 @@ class GovernanceService:
         )
         self.session.add(version)
         return await self._record("version.created", version)
+
+    async def transition_version(self, version_id: UUID, payload: VersionTransition):
+        await self.authorize(write=True)
+        version = await self._load(DatasetVersion, version_id, lock=True)
+        if version.state != payload.expected_state or (
+            version.state,
+            payload.state,
+        ) not in {("draft", "finalized"), ("finalized", "archived")}:
+            raise GovernanceConflict("Invalid or stale version lifecycle transition")
+        if payload.state == "finalized":
+            if any(
+                getattr(version, field) is None
+                for field in (
+                    "schema_version",
+                    "data_fingerprint",
+                    "collection_start",
+                    "collection_end",
+                    "source_references",
+                )
+            ):
+                raise GovernanceError("Finalization requires complete version metadata")
+            version.finalized_at = datetime.now(UTC)
+        else:
+            version.archived_at = datetime.now(UTC)
+        version.state = payload.state
+        return await self._record(f"version.{payload.state}", version)
+
+    async def _draft_version(self, version_id):
+        version = await self._load(DatasetVersion, version_id, lock=True)
+        if version.state != "draft":
+            raise GovernanceConflict("Finalized version provenance is immutable")
+        return version
 
     async def latest_documentation(self, version_id):
         return await self.session.scalar(
@@ -204,7 +250,7 @@ class GovernanceService:
 
     async def document_version(self, version_id: UUID, payload: DocumentationCreate):
         await self.authorize(write=True)
-        await self._load(DatasetVersion, version_id, lock=True)
+        await self._draft_version(version_id)
         previous = await self.latest_documentation(version_id)
         revision = previous.revision if previous else 0
         if payload.expected_revision != revision:
@@ -241,7 +287,7 @@ class GovernanceService:
         self, version_id: UUID, payload: DocumentationTransition
     ):
         await self.authorize(write=True)
-        await self._load(DatasetVersion, version_id, lock=True)
+        await self._draft_version(version_id)
         previous = await self.latest_documentation(version_id)
         if previous is None:
             raise GovernanceNotFound("No dataset documentation")
@@ -280,7 +326,9 @@ class GovernanceService:
         return await self._record(f"documentation.{payload.state}", row)
 
     async def _production_document(self, document):
-        await self._load(DatasetVersion, document.version_id, lock=True)
+        version = await self._load(DatasetVersion, document.version_id, lock=True)
+        if version.state == "archived":
+            raise GovernanceConflict("Archived versions cannot start production runs")
         latest = await self.latest_documentation(document.version_id)
         if latest.id != document.id:
             raise GovernanceConflict("Production runs require the latest documentation")
@@ -344,7 +392,7 @@ class GovernanceService:
 
     async def record_transformation(self, payload: TransformationCreate):
         await self.authorize(write=True)
-        output = await self._load(DatasetVersion, payload.output_version_id, lock=True)
+        output = await self._draft_version(payload.output_version_id)
         for identifier in payload.input_version_ids:
             source = await self._load(DatasetVersion, identifier)
             if _utc(source.created_at) >= _utc(output.created_at):
@@ -413,7 +461,7 @@ class GovernanceService:
 
     async def eligibility(self, version_id: UUID):
         await self.authorize()
-        await self._load(DatasetVersion, version_id)
+        version = await self._load(DatasetVersion, version_id)
         document = await self.latest_documentation(version_id)
         if not document:
             raise GovernanceNotFound("No dataset documentation")
@@ -422,5 +470,8 @@ class GovernanceService:
         )
         if not document.production_eligible:
             result.issues.append("production_not_requested")
+            result.eligible = False
+        if version.state == "archived":
+            result.issues.append("version_archived")
             result.eligible = False
         return result

@@ -23,8 +23,8 @@ as in Analytics. Composite foreign keys prevent cross-workspace provenance.
 - `dataset_versions` identifies a data/schema release independently of documentation.
 - `dataset_documentation` appends numbered, attributed datasheet revisions with a
   change reason and canonical SHA-256 digest. Optimistic `expected_revision` checks
-  plus a version-row lock prevent lost revisions. A documentation correction does
-  not require creating a new dataset version.
+  plus a version-row lock prevent lost revisions. A documentation correction on a draft data version does
+  not require creating a new dataset version. Finalized data versions freeze this history.
 - `collection_runs` pins an exact documentation revision and records lifecycle,
   timestamps, counts and an allowlisted error category. A workspace-scoped run key
   makes repeated creation idempotent; conflicting inputs return 409.
@@ -149,6 +149,81 @@ production permission. Transitions recheck terms/privacy/license eligibility whe
 the copied revision requests production eligibility. New production runs still
 require the latest exact revision, including after a documentation transition.
 
+## Reproducible dataset versions
+
+Migration `202610120300` extends the existing `dataset_versions` table. Its
+server-generated UUID `id` is the immutable reference for scouting results and
+future agent runs. `version_key` is unique within the dataset and never reused;
+new releases create new rows. Neither metadata nor identifiers can be edited,
+even in draft, preserving the governance foundation's immutable records.
+
+Create a version with `POST /datasets/{dataset_id}/versions`:
+
+```json
+{
+  "version_key": "signals-2026-10-02",
+  "schema_version": "artist-signals/2",
+  "data_fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "collection_start": "2026-10-01T00:00:00Z",
+  "collection_end": "2026-10-02T00:00:00Z",
+  "source_references": ["provider:export/2026-10-02"],
+  "parent_version_id": null
+}
+```
+
+`schema_version` identifies the data schema, independently of the datasheet
+contract's `schema_version`. `data_fingerprint` is a lowercase SHA-256 of the
+actual dataset artifact, computed by the adapter from its stable serialized
+bytes. The example digest is illustrative. Governance records this digest; it
+neither stores the artifact nor hashes documentation as a substitute for data.
+Adapters must retain the permitted artifact and its serialization specification
+and verify its digest when loading data for a run.
+
+Collection boundaries require timezone offsets and are normalized to UTC. Source
+references are non-sensitive, stable upstream snapshot/export references, scoped
+by the dataset's existing canonical `provider_id`. Do not use mutable "latest"
+references. A parent must exist in the same workspace and dataset, precede the
+child, and be finalized or archived. Multiple children may branch from a parent.
+Cross-dataset processing continues to use the existing transformation/lineage
+records. Missing or foreign IDs return 404; invalid parents return 400.
+
+All versions begin in `draft`. Supply all five metadata fields above (other than
+optional parent), finish documentation and transformation provenance, then call
+`POST /versions/{id}/transitions`:
+
+```json
+{ "expected_state": "draft", "state": "finalized" }
+```
+
+Only `draft -> finalized -> archived` is allowed. Finalization requires complete
+metadata and records a server-generated `finalized_at`. It freezes documentation
+history, transformations, and incoming lineage: even direct SQL cannot append
+provenance afterward. Corrections require a new version. Archiving records
+`archived_at` without altering content, fingerprints, ancestry, or finalization
+time. Archived versions remain retrievable but cannot begin production collection;
+archive a finalized version to withdraw it without rewriting historical evidence.
+Documentation publication and production eligibility remain separate controls.
+
+`GET /versions/{id}` returns exact version metadata, including `created_at` and
+lifecycle timestamps. `GET /datasets/{id}/versions` lists all historical versions
+in creation order with deterministic ID tie-breaking, pagination, and optional
+`state` filtering. Consumers persist the version UUID with their recommendations
+and select finalized versions for new runs. They must not resolve a mutable latest
+version when reproducing an earlier run. Documentation and transformations remain
+available through the existing version-scoped history APIs.
+
+Reads require `governance.view`; creation and transitions require
+`governance.manage`. State changes, audit facts and outbox events share a transaction.
+Stale/repeated transitions and duplicate version keys return 409. Dataset-row and
+version-row locks serialize concurrent creation, finalization and provenance
+writes on PostgreSQL; database uniqueness and triggers enforce the same invariants
+for direct SQL. SQLite serializes writers and installs equivalent guards.
+
+Legacy rows keep their UUIDs, timestamps, documentation and lineage. Unknown new
+metadata remains null and their lifecycle begins at draft, without claiming that
+old evidence is reproducible. Create a new complete version to finalize legacy
+material; historical rows are never backfilled with fabricated fingerprints.
+
 ## Reuse in A&R and future Analytics adapters
 
 `labelos_api.governance` exports strict Pydantic contracts; `GovernanceService`
@@ -165,7 +240,8 @@ Typical adapter sequence:
 4. Collect with provider-authorized storage and retention. Record counts and a
    terminal outcome in another transaction. Never send raw provider errors here.
 5. Create derived versions after their inputs and record transformation provenance.
-   Consumers keep version/run IDs alongside their own domain objects.
+   Finalize complete derived versions after recording documentation and provenance.
+   Consumers keep exact version/run IDs alongside their own domain objects.
 
 Existing Analytics ingestion is unchanged and remains usable without governance
 records. Existing commit-owning Analytics service methods are not an atomic

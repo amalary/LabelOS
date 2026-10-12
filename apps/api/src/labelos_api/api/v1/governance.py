@@ -31,6 +31,8 @@ from labelos_api.governance import (
     SourceRegistration,
     TransformationCreate,
     VersionCreate,
+    VersionState,
+    VersionTransition,
 )
 from labelos_api.services.governance_service import (
     GovernanceConflict,
@@ -97,6 +99,29 @@ class DatasetResponse(RecordResponse):
 class VersionResponse(RecordResponse):
     dataset_id: UUID
     version_key: str
+    schema_version: str | None
+    data_fingerprint: str | None
+    collection_start: datetime | None
+    collection_end: datetime | None
+    source_references: list[str] | None
+    parent_version_id: UUID | None
+    state: VersionState
+    finalized_at: datetime | None
+    archived_at: datetime | None
+
+    @field_serializer(
+        "created_at",
+        "collection_start",
+        "collection_end",
+        "finalized_at",
+        "archived_at",
+    )
+    def utc_timestamp(self, value: datetime | None):
+        return (
+            value.replace(tzinfo=UTC)
+            if value is not None and value.tzinfo is None
+            else value
+        )
 
 
 class DocumentationResponse(RecordResponse):
@@ -201,12 +226,28 @@ async def create_version(dataset_id: UUID, payload: VersionCreate, service: Serv
 
 @router.get("/datasets/{dataset_id}/versions", response_model=list[VersionResponse])
 async def versions(
-    dataset_id: UUID, service: Service, limit: Limit = 100, offset: Offset = 0
+    dataset_id: UUID,
+    service: Service,
+    limit: Limit = 100,
+    offset: Offset = 0,
+    state: VersionState | None = None,
 ):
     await service.get_record(Dataset, dataset_id)
     return await service.list_records(
-        DatasetVersion, dataset_id=dataset_id, limit=limit, offset=offset
+        DatasetVersion, dataset_id=dataset_id, state=state, limit=limit, offset=offset
     )
+
+
+@router.get("/versions/{version_id}", response_model=VersionResponse)
+async def version(version_id: UUID, service: Service):
+    return await service.get_record(DatasetVersion, version_id)
+
+
+@router.post("/versions/{version_id}/transitions", response_model=VersionResponse)
+async def transition_version(
+    version_id: UUID, payload: VersionTransition, service: Service
+):
+    return await service.transition_version(version_id, payload)
 
 
 @router.post(

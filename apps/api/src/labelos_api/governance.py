@@ -4,11 +4,11 @@ Only documentation and non-sensitive provenance belong here. Provider records,
 credentials, raw payloads and raw error messages belong outside these contracts.
 """
 
-from datetime import date
+from datetime import UTC, date
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
 Text = Annotated[str, Field(min_length=1, max_length=4000)]
 Key = Annotated[str, Field(min_length=1, max_length=120)]
@@ -169,6 +169,38 @@ class DatasetCreate(Contract):
 
 class VersionCreate(Contract):
     version_key: Key
+    schema_version: Key | None = None
+    # SHA-256 of the actual dataset artifact, supplied by the collecting adapter.
+    data_fingerprint: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")] | None = None
+    collection_start: AwareDatetime | None = None
+    collection_end: AwareDatetime | None = None
+    source_references: (
+        list[Annotated[str, Field(min_length=1, max_length=2000)]] | None
+    ) = Field(default=None, min_length=1, max_length=100)
+    parent_version_id: UUID | None = None
+
+    @model_validator(mode="after")
+    def valid_collection_window(self):
+        if (self.collection_start is None) != (self.collection_end is None):
+            raise ValueError("Both collection window boundaries are required")
+        if self.collection_start is not None and self.collection_end is not None:
+            if self.collection_end < self.collection_start:
+                raise ValueError("Collection window ends before it starts")
+            self.collection_start = self.collection_start.astimezone(UTC)
+            self.collection_end = self.collection_end.astimezone(UTC)
+        if self.source_references and len(set(self.source_references)) != len(
+            self.source_references
+        ):
+            raise ValueError("Duplicate source references")
+        return self
+
+
+VersionState = Literal["draft", "finalized", "archived"]
+
+
+class VersionTransition(Contract):
+    expected_state: VersionState
+    state: Literal["finalized", "archived"]
 
 
 class DocumentationCreate(Contract):

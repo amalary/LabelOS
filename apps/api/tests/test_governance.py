@@ -450,20 +450,31 @@ def test_migration_roundtrip_and_schema_parity(database_test_engine):
     lifecycle = scripts.get_revision("202610120200")
     assert revision.down_revision == "202609210100"
     assert lifecycle.down_revision == revision.revision
-    assert scripts.get_current_head() == lifecycle.revision
+    versioning = scripts.get_revision("202610120300")
+    assert versioning.down_revision == lifecycle.revision
+    assert scripts.get_current_head() == versioning.revision
     assert revision.module.guard_statements("postgresql") == guard_statements(
-        "postgresql"
+        "postgresql", versioning=False
     )
-    assert revision.module.guard_statements("sqlite") == guard_statements("sqlite")
+    assert revision.module.guard_statements("sqlite") == guard_statements(
+        "sqlite", versioning=False
+    )
+    for dialect in ("postgresql", "sqlite"):
+        assert all(
+            statement in guard_statements(dialect)
+            for statement in versioning.module.NEW_GUARDS[dialect]
+        )
 
     def check(conn):
         Base.metadata.create_all(conn)
         seed_system_roles_and_capabilities(conn)
         with Operations.context(MigrationContext.configure(conn)):
+            versioning.module.downgrade()
             lifecycle.module.downgrade()
             revision.module.downgrade()
             revision.module.upgrade()
             lifecycle.module.upgrade()
+            versioning.module.upgrade()
             names = {
                 "datasets",
                 "dataset_versions",
@@ -495,10 +506,12 @@ def test_migration_roundtrip_and_schema_parity(database_test_engine):
                 .all()
             )
             assert grants == ["admin", "owner"]
+            versioning.module.downgrade()
             lifecycle.module.downgrade()
             revision.module.downgrade()
             revision.module.upgrade()
             lifecycle.module.upgrade()
+            versioning.module.upgrade()
 
     async def run():
         async with database_test_engine.begin() as conn:

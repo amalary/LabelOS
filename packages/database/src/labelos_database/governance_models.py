@@ -51,6 +51,19 @@ class DatasetVersion(Base, GovernanceRecord):
     __tablename__ = "dataset_versions"
     dataset_id: Mapped[UUID]
     version_key: Mapped[str] = mapped_column(String(120))
+    schema_version: Mapped[str | None] = mapped_column(String(120))
+    data_fingerprint: Mapped[str | None] = mapped_column(String(64))
+    collection_start: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    collection_end: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    source_references: Mapped[list | None] = mapped_column(JSON(none_as_null=True))
+    # The insert guard validates same-dataset ancestry, including workspace and
+    # temporal ordering. All versions are protected from deletion.
+    parent_version_id: Mapped[UUID | None]
+    state: Mapped[str] = mapped_column(
+        String(20), default="draft", server_default="draft"
+    )
+    finalized_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     __table_args__ = (
         UniqueConstraint("id", "organization_id"),
         UniqueConstraint("dataset_id", "version_key"),
