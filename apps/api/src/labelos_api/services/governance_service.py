@@ -1,0 +1,426 @@
+"""Composable, authenticated governance operations; the caller commits/rolls back.
+
+Use with caller-owned repository writes in new A&R or Analytics adapters.
+Existing Analytics ingestion does not require governance records.
+"""
+
+import hashlib
+import json
+from datetime import UTC, datetime
+from uuid import UUID
+
+from labelos_database.models import (
+    AnalyticsProvider,
+    CollectionRun,
+    Dataset,
+    DatasetDocumentation,
+    DatasetLineage,
+    DatasetTransformation,
+    DatasetVersion,
+    GovernanceActivity,
+    User,
+)
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from labelos_api.authorization import (
+    AuthorizationActorInput,
+    AuthorizationResource,
+    Capability,
+    ResourceKind,
+    authorization_service,
+)
+from labelos_api.governance import (
+    CollectionRunCreate,
+    CollectionRunTransition,
+    DatasetCreate,
+    Datasheet,
+    DocumentationCreate,
+    DocumentationTransition,
+    SourceRegistration,
+    TransformationCreate,
+    VersionCreate,
+    documentation_issues,
+    validate_production,
+)
+from labelos_api.realtime import RealtimeEventType, RealtimePublisher
+from labelos_api.repositories import analytics
+
+
+class GovernanceError(ValueError):
+    pass
+
+
+class GovernanceNotFound(GovernanceError):
+    pass
+
+
+class GovernanceConflict(GovernanceError):
+    pass
+
+
+class GovernanceForbidden(GovernanceError):
+    pass
+
+
+def _utc(value):
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value
+
+
+class GovernanceService:
+    """Shared boundary for departments. An explicit actor is always required."""
+
+    def __init__(
+        self,
+        session: AsyncSession,
+        workspace_id: UUID,
+        *,
+        actor: AuthorizationActorInput,
+    ):
+        if actor is None:
+            raise GovernanceForbidden("An authenticated actor is required")
+        self.session = session
+        self.workspace_id = workspace_id
+        self.actor = actor
+        self._authorized_actor = None
+
+    async def authorize(self, *, write=False):
+        decision = await authorization_service.decide_capability(
+            self.session,
+            actor=self.actor,
+            workspace=self.workspace_id,
+            capability=(
+                Capability.governance_manage if write else Capability.governance_view
+            ),
+            resource=AuthorizationResource(
+                kind=ResourceKind.workspace,
+                id=self.workspace_id,
+                workspace_id=self.workspace_id,
+            ),
+        )
+        if not decision.allowed:
+            raise GovernanceForbidden(decision.reason)
+        self._authorized_actor = decision.actor
+
+    def actor_identity(self):
+        user = (
+            self.actor
+            if isinstance(self.actor, User)
+            else getattr(self.actor, "user", None)
+        )
+        ref = self._authorized_actor
+        if ref is None or not ref.subject:
+            raise GovernanceForbidden("An attributable actor is required")
+        return user, str(ref.kind), ref.subject
+
+    async def _load(self, model, identifier, *, lock=False):
+        query = select(model).where(
+            model.id == identifier, model.organization_id == self.workspace_id
+        )
+        if lock:
+            query = query.with_for_update().execution_options(populate_existing=True)
+        row = await self.session.scalar(query)
+        if row is None:
+            raise GovernanceNotFound("Governance resource not found in workspace")
+        return row
+
+    async def _record(self, action, row):
+        user, kind, key = self.actor_identity()
+        if user is None and self._authorized_actor.user_id is not None:
+            user = await self.session.get(User, self._authorized_actor.user_id)
+        await self.session.flush()
+        activity = GovernanceActivity(
+            organization_id=self.workspace_id,
+            action=action,
+            entity_id=row.id,
+            actor_kind=kind,
+            actor_key=key,
+        )
+        self.session.add(activity)
+        await self.session.flush()
+        await RealtimePublisher(self.session).publish(
+            organization_id=self.workspace_id,
+            event_type=RealtimeEventType.governance_changed,
+            actor=user,
+            entity_type=row.__tablename__,
+            entity_id=row.id,
+            operation_id=str(activity.id),
+            payload={"action": action, "activityId": str(activity.id)},
+        )
+        return row
+
+    async def register_source(self, payload: SourceRegistration):
+        await self.authorize(write=True)
+        existing = await analytics.get_provider_by_key(
+            self.session, self.workspace_id, payload.key
+        )
+        if existing:
+            if any(
+                getattr(existing, name) != getattr(payload, name)
+                for name in ("display_name", "provider_type", "external_account_id")
+            ):
+                raise GovernanceConflict(
+                    "Source key is already registered with different attributes"
+                )
+            return existing
+        source = await analytics.create_provider(
+            self.session,
+            self.workspace_id,
+            {
+                **payload.model_dump(),
+                "metadata_json": {},
+            },
+        )
+        return await self._record("source.registered", source)
+
+    async def create_dataset(self, payload: DatasetCreate):
+        await self.authorize(write=True)
+        await self._load(AnalyticsProvider, payload.provider_id)
+        dataset = Dataset(organization_id=self.workspace_id, **payload.model_dump())
+        self.session.add(dataset)
+        return await self._record("dataset.created", dataset)
+
+    async def create_version(self, dataset_id: UUID, payload: VersionCreate):
+        await self.authorize(write=True)
+        await self._load(Dataset, dataset_id, lock=True)
+        version = DatasetVersion(
+            organization_id=self.workspace_id,
+            dataset_id=dataset_id,
+            **payload.model_dump(),
+        )
+        self.session.add(version)
+        return await self._record("version.created", version)
+
+    async def latest_documentation(self, version_id):
+        return await self.session.scalar(
+            select(DatasetDocumentation)
+            .where(
+                DatasetDocumentation.organization_id == self.workspace_id,
+                DatasetDocumentation.version_id == version_id,
+            )
+            .order_by(DatasetDocumentation.revision.desc())
+            .limit(1)
+        )
+
+    async def document_version(self, version_id: UUID, payload: DocumentationCreate):
+        await self.authorize(write=True)
+        await self._load(DatasetVersion, version_id, lock=True)
+        previous = await self.latest_documentation(version_id)
+        revision = previous.revision if previous else 0
+        if payload.expected_revision != revision:
+            raise GovernanceConflict("Documentation revision changed")
+        eligibility = validate_production(
+            payload.document, today=datetime.now(UTC).date()
+        )
+        if payload.production_eligible and not eligibility.eligible:
+            raise GovernanceError(
+                "Production eligibility: " + ", ".join(eligibility.issues)
+            )
+        document = payload.document.model_dump(mode="json")
+        digest = hashlib.sha256(
+            json.dumps(document, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+        _, kind, key = self.actor_identity()
+        row = DatasetDocumentation(
+            organization_id=self.workspace_id,
+            version_id=version_id,
+            revision=revision + 1,
+            state="draft",
+            authored_revision=revision + 1,
+            document=document,
+            document_sha256=digest,
+            production_eligible=payload.production_eligible,
+            change_reason=payload.change_reason,
+            actor_kind=kind,
+            actor_key=key,
+        )
+        self.session.add(row)
+        return await self._record("documentation.created", row)
+
+    async def transition_documentation(
+        self, version_id: UUID, payload: DocumentationTransition
+    ):
+        await self.authorize(write=True)
+        await self._load(DatasetVersion, version_id, lock=True)
+        previous = await self.latest_documentation(version_id)
+        if previous is None:
+            raise GovernanceNotFound("No dataset documentation")
+        if payload.expected_revision != previous.revision:
+            raise GovernanceConflict("Documentation revision changed")
+        if (previous.state, payload.state) not in {
+            ("draft", "validated"),
+            ("validated", "published"),
+        }:
+            raise GovernanceConflict("Invalid documentation lifecycle transition")
+        document = Datasheet.model_validate(previous.document)
+        issues = documentation_issues(document)
+        if issues:
+            raise GovernanceError("Incomplete documentation: " + ", ".join(issues))
+        if previous.production_eligible:
+            eligibility = validate_production(document, today=datetime.now(UTC).date())
+            if not eligibility.eligible:
+                raise GovernanceError(
+                    "Production eligibility: " + ", ".join(eligibility.issues)
+                )
+        _, kind, key = self.actor_identity()
+        row = DatasetDocumentation(
+            organization_id=self.workspace_id,
+            version_id=version_id,
+            revision=previous.revision + 1,
+            state=payload.state,
+            authored_revision=previous.authored_revision or previous.revision,
+            document=previous.document,
+            document_sha256=previous.document_sha256,
+            production_eligible=previous.production_eligible,
+            change_reason=payload.change_reason,
+            actor_kind=kind,
+            actor_key=key,
+        )
+        self.session.add(row)
+        return await self._record(f"documentation.{payload.state}", row)
+
+    async def _production_document(self, document):
+        await self._load(DatasetVersion, document.version_id, lock=True)
+        latest = await self.latest_documentation(document.version_id)
+        if latest.id != document.id:
+            raise GovernanceConflict("Production runs require the latest documentation")
+        result = validate_production(
+            Datasheet.model_validate(document.document), today=datetime.now(UTC).date()
+        )
+        if not document.production_eligible or not result.eligible:
+            raise GovernanceError("Documentation is not currently production eligible")
+
+    async def create_run(self, payload: CollectionRunCreate):
+        await self.authorize(write=True)
+        existing = await self.session.scalar(
+            select(CollectionRun).where(
+                CollectionRun.organization_id == self.workspace_id,
+                CollectionRun.run_key == payload.run_key,
+            )
+        )
+        if existing:
+            if (
+                existing.documentation_id != payload.documentation_id
+                or existing.production != payload.production
+            ):
+                raise GovernanceConflict("Run key already used with different inputs")
+            return existing
+        document = await self._load(DatasetDocumentation, payload.documentation_id)
+        if payload.production:
+            await self._production_document(document)
+        run = CollectionRun(
+            organization_id=self.workspace_id, status="queued", **payload.model_dump()
+        )
+        self.session.add(run)
+        return await self._record("collection.queued", run)
+
+    async def transition_run(self, run_id: UUID, payload: CollectionRunTransition):
+        await self.authorize(write=True)
+        run = await self._load(CollectionRun, run_id, lock=True)
+        allowed = {
+            "queued": {"running", "cancelled"},
+            "running": {"succeeded", "failed", "cancelled"},
+        }
+        if payload.status not in allowed.get(run.status, set()):
+            raise GovernanceConflict("Invalid collection run transition")
+        if (
+            run.status == "queued"
+            and payload.status == "cancelled"
+            and payload.records_seen
+        ):
+            raise GovernanceError("An unstarted run cannot have collected records")
+        if payload.status == "running" and run.production:
+            await self._production_document(
+                await self._load(DatasetDocumentation, run.documentation_id)
+            )
+        now = datetime.now(UTC)
+        if payload.status == "running":
+            run.started_at = now
+        else:
+            run.completed_at = now
+        for key, value in payload.model_dump().items():
+            setattr(run, key, value)
+        return await self._record(f"collection.{payload.status}", run)
+
+    async def record_transformation(self, payload: TransformationCreate):
+        await self.authorize(write=True)
+        output = await self._load(DatasetVersion, payload.output_version_id, lock=True)
+        for identifier in payload.input_version_ids:
+            source = await self._load(DatasetVersion, identifier)
+            if _utc(source.created_at) >= _utc(output.created_at):
+                raise GovernanceError("Lineage inputs must precede the output version")
+        if payload.collection_run_id:
+            run = await self._load(CollectionRun, payload.collection_run_id)
+            document = await self._load(DatasetDocumentation, run.documentation_id)
+            if (
+                run.status != "succeeded"
+                or document.version_id not in payload.input_version_ids
+            ):
+                raise GovernanceError(
+                    "Collection run must succeed and belong to an input version"
+                )
+        transformation = DatasetTransformation(
+            organization_id=self.workspace_id,
+            **payload.model_dump(exclude={"input_version_ids"}),
+        )
+        self.session.add(transformation)
+        await self.session.flush()
+        self.session.add_all(
+            [
+                DatasetLineage(
+                    organization_id=self.workspace_id,
+                    transformation_id=transformation.id,
+                    input_version_id=identifier,
+                )
+                for identifier in payload.input_version_ids
+            ]
+        )
+        return await self._record("transformation.created", transformation)
+
+    async def list_records(self, model, *, limit=100, offset=0, **filters):
+        await self.authorize()
+        if model not in {
+            Dataset,
+            DatasetVersion,
+            DatasetDocumentation,
+            CollectionRun,
+            DatasetTransformation,
+            DatasetLineage,
+            GovernanceActivity,
+            AnalyticsProvider,
+        }:
+            raise GovernanceError("Unsupported governance resource")
+        if not 1 <= limit <= 500 or offset < 0:
+            raise GovernanceError("Invalid pagination")
+        query = select(model).where(model.organization_id == self.workspace_id)
+        for name, value in filters.items():
+            if value is not None:
+                query = query.where(getattr(model, name) == value)
+        ordering = (
+            (model.revision, model.id)
+            if model is DatasetDocumentation
+            else (model.created_at, model.id)
+        )
+        return list(
+            await self.session.scalars(
+                query.order_by(*ordering).limit(limit).offset(offset)
+            )
+        )
+
+    async def get_record(self, model, identifier):
+        await self.authorize()
+        return await self._load(model, identifier)
+
+    async def eligibility(self, version_id: UUID):
+        await self.authorize()
+        await self._load(DatasetVersion, version_id)
+        document = await self.latest_documentation(version_id)
+        if not document:
+            raise GovernanceNotFound("No dataset documentation")
+        result = validate_production(
+            Datasheet.model_validate(document.document), today=datetime.now(UTC).date()
+        )
+        if not document.production_eligible:
+            result.issues.append("production_not_requested")
+            result.eligible = False
+        return result

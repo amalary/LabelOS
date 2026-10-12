@@ -1,8 +1,10 @@
 import asyncio
 import os
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from dotenv import dotenv_values
 from fastapi.testclient import TestClient
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool, StaticPool
@@ -10,6 +12,16 @@ from sqlalchemy.schema import CreateSchema, DropSchema
 
 from labelos_api.config import get_settings
 from labelos_api.main import create_app
+
+# Load only the test database URL, before database fixture parametrization.
+# Explicit shell/CI settings (including an empty value) always take precedence.
+if "TEST_POSTGRES_URL" not in os.environ:
+    local_test_url = dotenv_values(
+        Path(__file__).resolve().parents[3] / ".env.test.local",
+        interpolate=False,
+    ).get("TEST_POSTGRES_URL")
+    if local_test_url:
+        os.environ["TEST_POSTGRES_URL"] = local_test_url
 
 
 @pytest.fixture(autouse=True)

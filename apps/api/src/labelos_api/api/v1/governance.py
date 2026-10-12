@@ -1,0 +1,335 @@
+"""Governance administration and department-neutral read interfaces."""
+
+from datetime import UTC, datetime
+from typing import Annotated
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from labelos_database.models import (
+    AnalyticsProvider,
+    CollectionRun,
+    Dataset,
+    DatasetDocumentation,
+    DatasetLineage,
+    DatasetTransformation,
+    DatasetVersion,
+    GovernanceActivity,
+)
+from pydantic import BaseModel, ConfigDict, Field, field_serializer
+from sqlalchemy.exc import IntegrityError
+
+from labelos_api.auth import CurrentUserContext, SessionDep, get_current_user_context
+from labelos_api.governance import (
+    CollectionRunCreate,
+    CollectionRunTransition,
+    DatasetCreate,
+    Datasheet,
+    DocumentationCreate,
+    DocumentationState,
+    DocumentationTransition,
+    Eligibility,
+    SourceRegistration,
+    TransformationCreate,
+    VersionCreate,
+)
+from labelos_api.services.governance_service import (
+    GovernanceConflict,
+    GovernanceError,
+    GovernanceForbidden,
+    GovernanceNotFound,
+    GovernanceService,
+)
+
+router = APIRouter(prefix="/workspaces/{workspace_id}/governance", tags=["governance"])
+
+
+async def service(
+    workspace_id: UUID,
+    session: SessionDep,
+    context: Annotated[CurrentUserContext, Depends(get_current_user_context)],
+):
+    """One transaction for state, permanent audit and outbox; never partial writes."""
+    try:
+        yield GovernanceService(session, workspace_id, actor=context)
+        await session.commit()
+    except (GovernanceError, IntegrityError) as exc:
+        await session.rollback()
+        code = 400
+        detail = str(exc)
+        if isinstance(exc, GovernanceForbidden):
+            code, detail = 403, "Insufficient governance permission"
+        elif isinstance(exc, GovernanceNotFound):
+            code = 404
+        elif isinstance(exc, (GovernanceConflict, IntegrityError)):
+            code, detail = 409, "Conflicting governance record or revision"
+        raise HTTPException(code, detail) from exc
+    except Exception:
+        await session.rollback()
+        raise
+
+
+Service = Annotated[GovernanceService, Depends(service, scope="function")]
+Limit = Annotated[int, Query(ge=1, le=500)]
+Offset = Annotated[int, Query(ge=0)]
+
+
+class RecordResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: UUID
+    workspace_id: UUID = Field(validation_alias="organization_id")
+    created_at: datetime
+
+
+class SourceResponse(RecordResponse):
+    key: str
+    display_name: str
+    provider_type: str
+    external_account_id: str | None
+
+
+class DatasetResponse(RecordResponse):
+    key: str
+    display_name: str
+    provider_id: UUID
+    owner_department: str
+
+
+class VersionResponse(RecordResponse):
+    dataset_id: UUID
+    version_key: str
+
+
+class DocumentationResponse(RecordResponse):
+    version_id: UUID
+    revision: int
+    state: DocumentationState
+    authored_revision: int | None
+    document: Datasheet
+    document_sha256: str
+    production_eligible: bool
+    change_reason: str
+    actor_kind: str
+    actor_key: str
+
+    @field_serializer("created_at")
+    def utc_timestamp(self, value: datetime):
+        return value.replace(tzinfo=UTC) if value.tzinfo is None else value
+
+    @field_serializer("document")
+    def stored_document(self, value: Datasheet):
+        # New optional contract fields must not change historical digest inputs.
+        return value.model_dump(mode="json", exclude_unset=True)
+
+
+class RunResponse(RecordResponse):
+    documentation_id: UUID
+    run_key: str
+    production: bool
+    status: str
+    started_at: datetime | None
+    completed_at: datetime | None
+    records_seen: int
+    records_written: int
+    records_rejected: int
+    error_code: str | None
+
+
+class TransformationResponse(RecordResponse):
+    output_version_id: UUID
+    collection_run_id: UUID | None
+    name: str
+    code_reference: str
+    parameters_sha256: str | None
+    description: str
+
+
+class LineageResponse(RecordResponse):
+    transformation_id: UUID
+    input_version_id: UUID
+
+
+class ActivityResponse(RecordResponse):
+    action: str
+    entity_id: UUID
+    actor_kind: str
+    actor_key: str
+
+
+@router.post("/sources", response_model=SourceResponse, status_code=201)
+async def register_source(payload: SourceRegistration, service: Service):
+    return await service.register_source(payload)
+
+
+@router.get("/sources", response_model=list[SourceResponse])
+async def sources(service: Service, limit: Limit = 100, offset: Offset = 0):
+    return await service.list_records(AnalyticsProvider, limit=limit, offset=offset)
+
+
+@router.post("/datasets", response_model=DatasetResponse, status_code=201)
+async def create_dataset(payload: DatasetCreate, service: Service):
+    return await service.create_dataset(payload)
+
+
+@router.get("/datasets", response_model=list[DatasetResponse])
+async def datasets(
+    service: Service,
+    provider_id: UUID | None = None,
+    owner_department: str | None = None,
+    limit: Limit = 100,
+    offset: Offset = 0,
+):
+    return await service.list_records(
+        Dataset,
+        provider_id=provider_id,
+        owner_department=owner_department,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.get("/datasets/{dataset_id}", response_model=DatasetResponse)
+async def dataset(dataset_id: UUID, service: Service):
+    return await service.get_record(Dataset, dataset_id)
+
+
+@router.post(
+    "/datasets/{dataset_id}/versions", response_model=VersionResponse, status_code=201
+)
+async def create_version(dataset_id: UUID, payload: VersionCreate, service: Service):
+    return await service.create_version(dataset_id, payload)
+
+
+@router.get("/datasets/{dataset_id}/versions", response_model=list[VersionResponse])
+async def versions(
+    dataset_id: UUID, service: Service, limit: Limit = 100, offset: Offset = 0
+):
+    await service.get_record(Dataset, dataset_id)
+    return await service.list_records(
+        DatasetVersion, dataset_id=dataset_id, limit=limit, offset=offset
+    )
+
+
+@router.post(
+    "/versions/{version_id}/documentation",
+    response_model=DocumentationResponse,
+    status_code=201,
+)
+async def document(version_id: UUID, payload: DocumentationCreate, service: Service):
+    return await service.document_version(version_id, payload)
+
+
+@router.get(
+    "/versions/{version_id}/documentation", response_model=list[DocumentationResponse]
+)
+async def documentation(
+    version_id: UUID,
+    service: Service,
+    limit: Limit = 100,
+    offset: Offset = 0,
+    state: DocumentationState | None = None,
+):
+    await service.get_record(DatasetVersion, version_id)
+    return await service.list_records(
+        DatasetDocumentation,
+        version_id=version_id,
+        state=state,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.get("/documentation/{documentation_id}", response_model=DocumentationResponse)
+async def documentation_revision(documentation_id: UUID, service: Service):
+    return await service.get_record(DatasetDocumentation, documentation_id)
+
+
+@router.post(
+    "/versions/{version_id}/documentation/transitions",
+    response_model=DocumentationResponse,
+    status_code=201,
+)
+async def transition_documentation(
+    version_id: UUID, payload: DocumentationTransition, service: Service
+):
+    return await service.transition_documentation(version_id, payload)
+
+
+@router.get("/versions/{version_id}/eligibility", response_model=Eligibility)
+async def eligibility(version_id: UUID, service: Service):
+    return await service.eligibility(version_id)
+
+
+@router.post("/collection-runs", response_model=RunResponse, status_code=201)
+async def create_run(payload: CollectionRunCreate, service: Service):
+    return await service.create_run(payload)
+
+
+@router.get("/collection-runs", response_model=list[RunResponse])
+async def runs(
+    service: Service,
+    documentation_id: UUID | None = None,
+    limit: Limit = 100,
+    offset: Offset = 0,
+):
+    return await service.list_records(
+        CollectionRun, documentation_id=documentation_id, limit=limit, offset=offset
+    )
+
+
+@router.get("/collection-runs/{run_id}", response_model=RunResponse)
+async def run(run_id: UUID, service: Service):
+    return await service.get_record(CollectionRun, run_id)
+
+
+@router.post("/collection-runs/{run_id}/transitions", response_model=RunResponse)
+async def transition(run_id: UUID, payload: CollectionRunTransition, service: Service):
+    return await service.transition_run(run_id, payload)
+
+
+@router.post("/transformations", response_model=TransformationResponse, status_code=201)
+async def create_transformation(payload: TransformationCreate, service: Service):
+    return await service.record_transformation(payload)
+
+
+@router.get("/transformations", response_model=list[TransformationResponse])
+async def transformations(
+    service: Service,
+    output_version_id: UUID | None = None,
+    limit: Limit = 100,
+    offset: Offset = 0,
+):
+    return await service.list_records(
+        DatasetTransformation,
+        output_version_id=output_version_id,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.get("/lineage", response_model=list[LineageResponse])
+async def lineage(
+    service: Service,
+    transformation_id: UUID | None = None,
+    input_version_id: UUID | None = None,
+    limit: Limit = 100,
+    offset: Offset = 0,
+):
+    return await service.list_records(
+        DatasetLineage,
+        transformation_id=transformation_id,
+        input_version_id=input_version_id,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.get("/activity", response_model=list[ActivityResponse])
+async def activity(
+    service: Service,
+    entity_id: UUID | None = None,
+    limit: Limit = 100,
+    offset: Offset = 0,
+):
+    return await service.list_records(
+        GovernanceActivity, entity_id=entity_id, limit=limit, offset=offset
+    )

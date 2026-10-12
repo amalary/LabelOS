@@ -8,6 +8,7 @@ from labelos_api.api.v1.artists import router as artists_router
 from labelos_api.api.v1.campaign_calendar import router as campaign_calendar_router
 from labelos_api.api.v1.campaigns import router as campaigns_router
 from labelos_api.api.v1.dashboard import router as dashboard_router
+from labelos_api.api.v1.governance import router as governance_router
 from labelos_api.api.v1.marketing_content import router as marketing_content_router
 from labelos_api.api.v1.marketing_media import router as marketing_media_router
 from labelos_api.api.v1.me import router as me_router
@@ -27,6 +28,7 @@ from labelos_api.api.v1.status import router as status_router
 from labelos_api.api.v1.webhooks import router as webhooks_router
 
 api_router = APIRouter()
+api_router.include_router(governance_router)
 api_router.include_router(analytics_router)
 api_router.include_router(approvals_router)
 api_router.include_router(artist_profiles_router)

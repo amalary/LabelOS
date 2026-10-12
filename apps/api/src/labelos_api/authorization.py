@@ -125,6 +125,8 @@ INITIAL_ROLE_CAPABILITIES: dict[MembershipRole, frozenset[Capability]] = {
     MembershipRole.admin: frozenset(
         {
             Capability.workspace_view,
+            Capability.governance_view,
+            Capability.governance_manage,
             Capability.workspace_update,
             Capability.workspace_member_view,
             Capability.workspace_member_invite,
@@ -173,6 +175,7 @@ INITIAL_ROLE_CAPABILITIES: dict[MembershipRole, frozenset[Capability]] = {
     ),
     MembershipRole.member: frozenset(
         {
+            Capability.governance_view,
             Capability.artist_profile_view,
             Capability.marketing_campaign_view,
             Capability.marketing_account_view,
@@ -186,6 +189,8 @@ INITIAL_ROLE_CAPABILITIES: dict[MembershipRole, frozenset[Capability]] = {
 }
 
 CAPABILITY_DEPARTMENTS: dict[Capability, frozenset[str]] = {
+    Capability.governance_view: frozenset(),
+    Capability.governance_manage: frozenset(),
     Capability.workspace_view: frozenset({"administration", "management"}),
     Capability.workspace_update: frozenset({"administration"}),
     Capability.workspace_member_view: frozenset({"administration", "management"}),
