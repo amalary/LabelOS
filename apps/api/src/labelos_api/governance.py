@@ -223,10 +223,60 @@ class CollectionRunCreate(Contract):
     documentation_id: UUID
     run_key: Annotated[str, Field(min_length=1, max_length=160)]
     production: bool = False
+    job_id: UUID | None = None
+    retry_of_id: UUID | None = None
+    max_attempts: int = Field(default=3, ge=1, le=20)
+    not_before: AwareDatetime | None = None
+
+    @model_validator(mode="after")
+    def utc_retry_time(self):
+        if self.not_before is not None:
+            self.not_before = self.not_before.astimezone(UTC)
+        return self
+
+
+RunStatus = Literal[
+    "queued",
+    "running",
+    "completed",
+    "partially_completed",
+    "failed",
+    "cancelled",
+    "succeeded",  # Historical API spelling remains supported.
+]
+
+
+class CollectionCheckpoint(Contract):
+    """Safe resume coordinates; opaque provider cursors belong in a secret store."""
+
+    offset: int = Field(default=0, ge=0, strict=True)
+    page: int = Field(default=0, ge=0, strict=True)
+    cursor_reference: UUID | None = None
+
+
+class CollectionRunProgress(Contract):
+    expected_revision: int = Field(ge=0)
+    records_seen: int = Field(ge=0)
+    records_written: int = Field(ge=0)
+    records_rejected: int = Field(ge=0)
+    checkpoint: CollectionCheckpoint
+
+    @model_validator(mode="after")
+    def consistent_counts(self):
+        if self.records_written + self.records_rejected > self.records_seen:
+            raise ValueError("Written and rejected counts exceed records seen")
+        return self
 
 
 class CollectionRunTransition(Contract):
-    status: Literal["running", "succeeded", "failed", "cancelled"]
+    status: Literal[
+        "running",
+        "completed",
+        "partially_completed",
+        "succeeded",
+        "failed",
+        "cancelled",
+    ]
     records_seen: int = Field(default=0, ge=0)
     records_written: int = Field(default=0, ge=0)
     records_rejected: int = Field(default=0, ge=0)
@@ -246,8 +296,14 @@ class CollectionRunTransition(Contract):
     def consistent_outcome(self):
         if self.records_written + self.records_rejected > self.records_seen:
             raise ValueError("Written and rejected counts exceed records seen")
-        if (self.status == "failed") != (self.error_code is not None):
-            raise ValueError("Only failed runs require an error code")
+        if (self.status in {"failed", "partially_completed"}) != (
+            self.error_code is not None
+        ):
+            raise ValueError(
+                "Failed and partially completed runs require an error code"
+            )
+        if self.status == "partially_completed" and not self.records_written:
+            raise ValueError("Partial completion requires some written records")
         if self.status == "running" and self.records_seen:
             raise ValueError("Record counts are reported when a run finishes")
         return self

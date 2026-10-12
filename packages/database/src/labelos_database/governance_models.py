@@ -14,8 +14,9 @@ from sqlalchemy import (
     Integer,
     String,
     UniqueConstraint,
+    select,
 )
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, column_property, mapped_column
 
 from labelos_database.base import Base, Timestamp, UUIDPrimaryKey
 from labelos_database.governance_guards import register_governance_guards
@@ -114,7 +115,7 @@ class DatasetDocumentation(Base, GovernanceRecord):
 
 class CollectionRun(Base, GovernanceRecord):
     __tablename__ = "collection_runs"
-    documentation_id: Mapped[UUID]
+    documentation_id: Mapped[UUID] = mapped_column()
     run_key: Mapped[str] = mapped_column(String(160))
     production: Mapped[bool] = mapped_column(Boolean)
     status: Mapped[str] = mapped_column(String(30))
@@ -126,16 +127,52 @@ class CollectionRun(Base, GovernanceRecord):
         Integer, default=0, server_default="0"
     )
     error_code: Mapped[str | None] = mapped_column(String(60))
+    job_id: Mapped[UUID | None]
+    retry_of_id: Mapped[UUID | None]
+    attempt: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
+    max_attempts: Mapped[int] = mapped_column(Integer, default=3, server_default="3")
+    not_before: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    checkpoint: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
+    progress_revision: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0"
+    )
+    # Resolve immutable provenance without duplicating source/version ownership.
+    version_id = column_property(
+        select(DatasetDocumentation.version_id)
+        .where(DatasetDocumentation.id == documentation_id)
+        .scalar_subquery()
+    )
+    source_id = column_property(
+        select(Dataset.provider_id)
+        .join(DatasetVersion, DatasetVersion.dataset_id == Dataset.id)
+        .join(
+            DatasetDocumentation, DatasetDocumentation.version_id == DatasetVersion.id
+        )
+        .where(DatasetDocumentation.id == documentation_id)
+        .scalar_subquery()
+    )
     __table_args__ = (
         UniqueConstraint("id", "organization_id"),
         UniqueConstraint("organization_id", "run_key"),
+        UniqueConstraint("retry_of_id", name="uq_collection_runs_retry_of_id"),
+        ForeignKeyConstraint(
+            ["retry_of_id", "organization_id"],
+            ["collection_runs.id", "collection_runs.organization_id"],
+            ondelete="RESTRICT",
+        ),
+        CheckConstraint(
+            "attempt >= 1 AND attempt <= max_attempts AND max_attempts <= 20 "
+            "AND progress_revision >= 0",
+            name="retry_metadata",
+        ),
         ForeignKeyConstraint(
             ["documentation_id", "organization_id"],
             ["dataset_documentation.id", "dataset_documentation.organization_id"],
             ondelete="RESTRICT",
         ),
         CheckConstraint(
-            "status IN ('queued', 'running', 'succeeded', 'failed', 'cancelled')",
+            "status IN ('queued', 'running', 'succeeded', 'completed', "
+            "'partially_completed', 'failed', 'cancelled')",
             name="status",
         ),
         CheckConstraint(
@@ -147,7 +184,8 @@ class CollectionRun(Base, GovernanceRecord):
             "(status = 'queued' AND started_at IS NULL AND completed_at IS NULL) "
             "OR (status = 'running' AND started_at IS NOT NULL "
             "AND completed_at IS NULL) OR (status IN "
-            "('succeeded', 'failed', 'cancelled') AND completed_at IS NOT NULL)",
+            "('succeeded', 'completed', 'partially_completed', 'failed', 'cancelled') "
+            "AND completed_at IS NOT NULL)",
             name="status_timestamps",
         ),
         CheckConstraint(
@@ -158,8 +196,8 @@ class CollectionRun(Base, GovernanceRecord):
             name="timestamp_order",
         ),
         CheckConstraint(
-            "(status = 'failed' AND error_code IS NOT NULL) "
-            "OR (status != 'failed' AND error_code IS NULL)",
+            "(status IN ('failed', 'partially_completed') AND error_code IS NOT NULL) "
+            "OR (status NOT IN ('failed', 'partially_completed') AND error_code IS NULL)",
             name="failure_error",
         ),
         Index("ix_collection_runs_organization_id", "organization_id"),

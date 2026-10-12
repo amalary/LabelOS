@@ -452,12 +452,14 @@ def test_migration_roundtrip_and_schema_parity(database_test_engine):
     assert lifecycle.down_revision == revision.revision
     versioning = scripts.get_revision("202610120300")
     assert versioning.down_revision == lifecycle.revision
-    assert scripts.get_current_head() == versioning.revision
+    tracking = scripts.get_revision("202610120400")
+    assert tracking.down_revision == versioning.revision
+    assert scripts.get_current_head() == tracking.revision
     assert revision.module.guard_statements("postgresql") == guard_statements(
-        "postgresql", versioning=False
+        "postgresql", versioning=False, collection_tracking=False
     )
     assert revision.module.guard_statements("sqlite") == guard_statements(
-        "sqlite", versioning=False
+        "sqlite", versioning=False, collection_tracking=False
     )
     for dialect in ("postgresql", "sqlite"):
         assert all(
@@ -469,12 +471,14 @@ def test_migration_roundtrip_and_schema_parity(database_test_engine):
         Base.metadata.create_all(conn)
         seed_system_roles_and_capabilities(conn)
         with Operations.context(MigrationContext.configure(conn)):
+            tracking.module.downgrade()
             versioning.module.downgrade()
             lifecycle.module.downgrade()
             revision.module.downgrade()
             revision.module.upgrade()
             lifecycle.module.upgrade()
             versioning.module.upgrade()
+            tracking.module.upgrade()
             names = {
                 "datasets",
                 "dataset_versions",
@@ -506,12 +510,14 @@ def test_migration_roundtrip_and_schema_parity(database_test_engine):
                 .all()
             )
             assert grants == ["admin", "owner"]
+            tracking.module.downgrade()
             versioning.module.downgrade()
             lifecycle.module.downgrade()
             revision.module.downgrade()
             revision.module.upgrade()
             lifecycle.module.upgrade()
             versioning.module.upgrade()
+            tracking.module.upgrade()
 
     async def run():
         async with database_test_engine.begin() as conn:

@@ -32,6 +32,7 @@ from labelos_api.authorization import (
 )
 from labelos_api.governance import (
     CollectionRunCreate,
+    CollectionRunProgress,
     CollectionRunTransition,
     DatasetCreate,
     Datasheet,
@@ -127,8 +128,9 @@ class GovernanceService:
 
     async def _record(self, action, row):
         user, kind, key = self.actor_identity()
-        if user is None and self._authorized_actor.user_id is not None:
-            user = await self.session.get(User, self._authorized_actor.user_id)
+        actor = self._authorized_actor
+        if user is None and actor is not None and actor.user_id is not None:
+            user = await self.session.get(User, actor.user_id)
         await self.session.flush()
         activity = GovernanceActivity(
             organization_id=self.workspace_id,
@@ -148,6 +150,8 @@ class GovernanceService:
             operation_id=str(activity.id),
             payload={"action": action, "activityId": str(activity.id)},
         )
+        if isinstance(row, CollectionRun):
+            await self.session.refresh(row, attribute_names=["source_id", "version_id"])
         return row
 
     async def register_source(self, payload: SourceRegistration):
@@ -330,7 +334,7 @@ class GovernanceService:
         if version.state == "archived":
             raise GovernanceConflict("Archived versions cannot start production runs")
         latest = await self.latest_documentation(document.version_id)
-        if latest.id != document.id:
+        if latest is None or latest.id != document.id:
             raise GovernanceConflict("Production runs require the latest documentation")
         result = validate_production(
             Datasheet.model_validate(document.document), today=datetime.now(UTC).date()
@@ -340,6 +344,10 @@ class GovernanceService:
 
     async def create_run(self, payload: CollectionRunCreate):
         await self.authorize(write=True)
+        # Serialize duplicate deliveries and retry creation for this provenance.
+        document = await self._load(
+            DatasetDocumentation, payload.documentation_id, lock=True
+        )
         existing = await self.session.scalar(
             select(CollectionRun).where(
                 CollectionRun.organization_id == self.workspace_id,
@@ -350,14 +358,43 @@ class GovernanceService:
             if (
                 existing.documentation_id != payload.documentation_id
                 or existing.production != payload.production
+                or existing.job_id != payload.job_id
+                or existing.retry_of_id != payload.retry_of_id
+                or existing.max_attempts != payload.max_attempts
+                or (None if existing.not_before is None else _utc(existing.not_before))
+                != payload.not_before
             ):
                 raise GovernanceConflict("Run key already used with different inputs")
             return existing
-        document = await self._load(DatasetDocumentation, payload.documentation_id)
+        attempt = 1
+        checkpoint = None
+        if payload.retry_of_id:
+            previous = await self._load(CollectionRun, payload.retry_of_id, lock=True)
+            if (
+                previous.status not in {"failed", "partially_completed"}
+                or previous.documentation_id != payload.documentation_id
+                or previous.production != payload.production
+                or previous.max_attempts != payload.max_attempts
+                or previous.attempt >= previous.max_attempts
+            ):
+                raise GovernanceConflict("Run is not eligible for this retry")
+            if await self.session.scalar(
+                select(CollectionRun.id).where(
+                    CollectionRun.organization_id == self.workspace_id,
+                    CollectionRun.retry_of_id == previous.id,
+                )
+            ):
+                raise GovernanceConflict("Run already has a retry attempt")
+            attempt = previous.attempt + 1
+            checkpoint = previous.checkpoint
         if payload.production:
             await self._production_document(document)
         run = CollectionRun(
-            organization_id=self.workspace_id, status="queued", **payload.model_dump()
+            organization_id=self.workspace_id,
+            status="queued",
+            attempt=attempt,
+            checkpoint=checkpoint,
+            **payload.model_dump(),
         )
         self.session.add(run)
         return await self._record("collection.queued", run)
@@ -365,9 +402,25 @@ class GovernanceService:
     async def transition_run(self, run_id: UUID, payload: CollectionRunTransition):
         await self.authorize(write=True)
         run = await self._load(CollectionRun, run_id, lock=True)
+        terminal = {
+            "completed",
+            "succeeded",
+            "partially_completed",
+            "failed",
+            "cancelled",
+        }
+        if run.status in terminal and run.status == payload.status:
+            if any(
+                getattr(run, key) != value
+                for key, value in payload.model_dump().items()
+            ):
+                raise GovernanceConflict(
+                    "Completion was already recorded with a different outcome"
+                )
+            return run
         allowed = {
             "queued": {"running", "cancelled"},
-            "running": {"succeeded", "failed", "cancelled"},
+            "running": terminal,
         }
         if payload.status not in allowed.get(run.status, set()):
             raise GovernanceConflict("Invalid collection run transition")
@@ -382,6 +435,13 @@ class GovernanceService:
                 await self._load(DatasetDocumentation, run.documentation_id)
             )
         now = datetime.now(UTC)
+        if (
+            payload.status == "running"
+            and run.not_before
+            and now < _utc(run.not_before)
+        ):
+            raise GovernanceConflict("Run is not due yet")
+        self._check_run_counts(run, payload)
         if payload.status == "running":
             run.started_at = now
         else:
@@ -389,6 +449,30 @@ class GovernanceService:
         for key, value in payload.model_dump().items():
             setattr(run, key, value)
         return await self._record(f"collection.{payload.status}", run)
+
+    @staticmethod
+    def _check_run_counts(run, payload):
+        if any(
+            getattr(payload, field) < getattr(run, field)
+            for field in ("records_seen", "records_written", "records_rejected")
+        ):
+            raise GovernanceConflict("Collection counts cannot move backwards")
+
+    async def checkpoint_run(self, run_id: UUID, payload: CollectionRunProgress):
+        """Flush with the adapter's data writes; caller owns the transaction."""
+        await self.authorize(write=True)
+        run = await self._load(CollectionRun, run_id, lock=True)
+        if (
+            run.status != "running"
+            or run.progress_revision != payload.expected_revision
+        ):
+            raise GovernanceConflict("Invalid or stale collection checkpoint")
+        self._check_run_counts(run, payload)
+        for field in ("records_seen", "records_written", "records_rejected"):
+            setattr(run, field, getattr(payload, field))
+        run.checkpoint = payload.checkpoint.model_dump(mode="json")
+        run.progress_revision += 1
+        return await self._record("collection.checkpointed", run)
 
     async def record_transformation(self, payload: TransformationCreate):
         await self.authorize(write=True)
@@ -401,7 +485,7 @@ class GovernanceService:
             run = await self._load(CollectionRun, payload.collection_run_id)
             document = await self._load(DatasetDocumentation, run.documentation_id)
             if (
-                run.status != "succeeded"
+                run.status not in {"succeeded", "completed"}
                 or document.version_id not in payload.input_version_ids
             ):
                 raise GovernanceError(

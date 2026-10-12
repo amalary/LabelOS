@@ -20,7 +20,9 @@ from sqlalchemy.exc import IntegrityError
 
 from labelos_api.auth import CurrentUserContext, SessionDep, get_current_user_context
 from labelos_api.governance import (
+    CollectionCheckpoint,
     CollectionRunCreate,
+    CollectionRunProgress,
     CollectionRunTransition,
     DatasetCreate,
     Datasheet,
@@ -28,6 +30,7 @@ from labelos_api.governance import (
     DocumentationState,
     DocumentationTransition,
     Eligibility,
+    RunStatus,
     SourceRegistration,
     TransformationCreate,
     VersionCreate,
@@ -148,15 +151,32 @@ class DocumentationResponse(RecordResponse):
 
 class RunResponse(RecordResponse):
     documentation_id: UUID
+    source_id: UUID
+    version_id: UUID
     run_key: str
+    job_id: UUID | None
+    retry_of_id: UUID | None
+    attempt: int
+    max_attempts: int
+    not_before: datetime | None
+    checkpoint: CollectionCheckpoint | None
+    progress_revision: int
     production: bool
-    status: str
+    status: RunStatus
     started_at: datetime | None
     completed_at: datetime | None
     records_seen: int
     records_written: int
     records_rejected: int
     error_code: str | None
+
+    @field_serializer("created_at", "started_at", "completed_at", "not_before")
+    def utc_timestamp(self, value: datetime | None):
+        return (
+            value.replace(tzinfo=UTC)
+            if value is not None and value.tzinfo is None
+            else value
+        )
 
 
 class TransformationResponse(RecordResponse):
@@ -309,11 +329,24 @@ async def create_run(payload: CollectionRunCreate, service: Service):
 async def runs(
     service: Service,
     documentation_id: UUID | None = None,
+    source_id: UUID | None = None,
+    version_id: UUID | None = None,
+    job_id: UUID | None = None,
+    retry_of_id: UUID | None = None,
+    status: RunStatus | None = None,
     limit: Limit = 100,
     offset: Offset = 0,
 ):
     return await service.list_records(
-        CollectionRun, documentation_id=documentation_id, limit=limit, offset=offset
+        CollectionRun,
+        documentation_id=documentation_id,
+        source_id=source_id,
+        version_id=version_id,
+        job_id=job_id,
+        retry_of_id=retry_of_id,
+        status=status,
+        limit=limit,
+        offset=offset,
     )
 
 
@@ -325,6 +358,11 @@ async def run(run_id: UUID, service: Service):
 @router.post("/collection-runs/{run_id}/transitions", response_model=RunResponse)
 async def transition(run_id: UUID, payload: CollectionRunTransition, service: Service):
     return await service.transition_run(run_id, payload)
+
+
+@router.post("/collection-runs/{run_id}/checkpoints", response_model=RunResponse)
+async def checkpoint(run_id: UUID, payload: CollectionRunProgress, service: Service):
+    return await service.checkpoint_run(run_id, payload)
 
 
 @router.post("/transformations", response_model=TransformationResponse, status_code=201)

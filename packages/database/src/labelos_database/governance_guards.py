@@ -3,7 +3,7 @@
 from sqlalchemy import DDL, event
 
 
-def guard_statements(dialect, *, versioning=True):
+def guard_statements(dialect, *, versioning=True, collection_tracking=True):
     immutable = (
         "datasets",
         "dataset_versions",
@@ -28,6 +28,8 @@ def guard_statements(dialect, *, versioning=True):
         "UPDATE": f"({changed}) OR NOT ((OLD.status = 'queued' AND NEW.status IN ('running', 'cancelled')) OR (OLD.status = 'running' AND NEW.status IN ('succeeded', 'failed', 'cancelled'))) OR (OLD.started_at IS NOT NULL AND OLD.started_at {distinct} NEW.started_at)",
         "DELETE": "1 = 1",
     }
+    if collection_tracking:
+        checks["collection_runs"].update(collection_run_guards(dialect))
     # Ordering versions makes the lineage graph acyclic, including direct SQL writes.
     checks["dataset_lineage"][
         "INSERT"
@@ -55,6 +57,63 @@ def guard_statements(dialect, *, versioning=True):
                     f"CREATE TRIGGER {name} BEFORE {operation} ON {table} WHEN {condition} BEGIN SELECT RAISE(ABORT, 'Invalid or immutable governance history'); END"
                 )
     return statements
+
+
+def collection_run_guards(dialect):
+    distinct = "IS DISTINCT FROM" if dialect == "postgresql" else "IS NOT"
+    fixed = (
+        "id",
+        "organization_id",
+        "documentation_id",
+        "run_key",
+        "production",
+        "created_at",
+        "job_id",
+        "retry_of_id",
+        "attempt",
+        "max_attempts",
+        "not_before",
+    )
+    changed = " OR ".join(f"OLD.{c} {distinct} NEW.{c}" for c in fixed)
+    checkpoint_changed = (
+        f"CAST(OLD.checkpoint AS TEXT) {distinct} CAST(NEW.checkpoint AS TEXT)"
+    )
+    monotonic = " OR ".join(
+        f"NEW.{c} < OLD.{c}"
+        for c in ("records_seen", "records_written", "records_rejected")
+    )
+    invalid_error = (
+        "NEW.error_code IS NOT NULL AND NEW.error_code NOT IN "
+        "('provider_unavailable', 'rate_limited', 'access_denied', 'invalid_data', "
+        "'terms_changed', 'internal_error')"
+    )
+    return {
+        "INSERT": (
+            "NEW.status != 'queued' OR NEW.progress_revision != 0 "
+            "OR NEW.records_seen != 0 OR NEW.records_written != 0 OR NEW.records_rejected != 0 "
+            "OR (NEW.retry_of_id IS NULL AND (NEW.attempt != 1 OR NEW.checkpoint IS NOT NULL)) "
+            "OR (NEW.retry_of_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM collection_runs p "
+            "WHERE p.id = NEW.retry_of_id AND p.organization_id = NEW.organization_id "
+            "AND p.documentation_id = NEW.documentation_id AND p.production = NEW.production "
+            "AND p.status IN ('failed', 'partially_completed') AND NEW.attempt = p.attempt + 1 "
+            "AND NEW.max_attempts = p.max_attempts "
+            f"AND NOT (CAST(p.checkpoint AS TEXT) {distinct} CAST(NEW.checkpoint AS TEXT))))"
+        ),
+        "UPDATE": (
+            f"({changed}) OR ({monotonic}) OR ({invalid_error}) "
+            "OR (NEW.status = 'partially_completed' AND NEW.records_written = 0) "
+            f"OR (OLD.started_at IS NOT NULL AND OLD.started_at {distinct} NEW.started_at) "
+            "OR NOT ((OLD.status = 'queued' AND NEW.status IN ('running', 'cancelled') "
+            "AND NEW.records_seen = 0 AND NEW.progress_revision = OLD.progress_revision "
+            f"AND NOT ({checkpoint_changed}) "
+            "AND (NEW.status != 'running' OR NEW.not_before IS NULL OR NEW.started_at >= NEW.not_before)) "
+            "OR (OLD.status = 'running' AND NEW.status = 'running' "
+            "AND NEW.progress_revision = OLD.progress_revision + 1) "
+            "OR (OLD.status = 'running' AND NEW.status IN "
+            "('completed', 'succeeded', 'partially_completed', 'failed', 'cancelled') "
+            f"AND NEW.progress_revision = OLD.progress_revision AND NOT ({checkpoint_changed})))"
+        ),
+    }
 
 
 def version_guards(dialect):
