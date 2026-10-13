@@ -298,8 +298,11 @@ def test_tracking_migration_preserves_populated_history(governance_db):
 
     def roundtrip(connection):
         with Operations.context(MigrationContext.configure(connection)):
+            provenance = scripts.get_revision("202610120500").module
+            provenance.downgrade()
             migration.downgrade()
             migration.upgrade()
+            provenance.upgrade()
 
     async def exercise():
         async with maker() as session:

@@ -603,8 +603,11 @@ def test_version_migration_preserves_legacy_evidence(governance_db):
 
             def migrate(conn):
                 with Operations.context(MigrationContext.configure(conn)):
+                    provenance = scripts.get_revision("202610120500").module
+                    provenance.downgrade()
                     migration.downgrade()
                     migration.upgrade()
+                    provenance.upgrade()
 
             await connection.run_sync(migrate)
             session.expire_all()

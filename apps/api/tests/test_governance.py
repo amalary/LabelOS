@@ -454,7 +454,9 @@ def test_migration_roundtrip_and_schema_parity(database_test_engine):
     assert versioning.down_revision == lifecycle.revision
     tracking = scripts.get_revision("202610120400")
     assert tracking.down_revision == versioning.revision
-    assert scripts.get_current_head() == tracking.revision
+    provenance = scripts.get_revision("202610120500")
+    assert provenance.down_revision == tracking.revision
+    assert scripts.get_current_head() == provenance.revision
     assert revision.module.guard_statements("postgresql") == guard_statements(
         "postgresql", versioning=False, collection_tracking=False
     )
@@ -471,6 +473,7 @@ def test_migration_roundtrip_and_schema_parity(database_test_engine):
         Base.metadata.create_all(conn)
         seed_system_roles_and_capabilities(conn)
         with Operations.context(MigrationContext.configure(conn)):
+            provenance.module.downgrade()
             tracking.module.downgrade()
             versioning.module.downgrade()
             lifecycle.module.downgrade()
@@ -479,6 +482,7 @@ def test_migration_roundtrip_and_schema_parity(database_test_engine):
             lifecycle.module.upgrade()
             versioning.module.upgrade()
             tracking.module.upgrade()
+            provenance.module.upgrade()
             names = {
                 "datasets",
                 "dataset_versions",
@@ -487,6 +491,9 @@ def test_migration_roundtrip_and_schema_parity(database_test_engine):
                 "dataset_transformations",
                 "dataset_lineage",
                 "governance_activity",
+                "provenance_records",
+                "provenance_transformations",
+                "provenance_edges",
             }
             context = MigrationContext.configure(
                 conn,
@@ -510,6 +517,7 @@ def test_migration_roundtrip_and_schema_parity(database_test_engine):
                 .all()
             )
             assert grants == ["admin", "owner"]
+            provenance.module.downgrade()
             tracking.module.downgrade()
             versioning.module.downgrade()
             lifecycle.module.downgrade()
@@ -518,6 +526,7 @@ def test_migration_roundtrip_and_schema_parity(database_test_engine):
             lifecycle.module.upgrade()
             versioning.module.upgrade()
             tracking.module.upgrade()
+            provenance.module.upgrade()
 
     async def run():
         async with database_test_engine.begin() as conn:

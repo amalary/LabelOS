@@ -3832,3 +3832,9 @@ from labelos_database.governance_models import (  # noqa: E402, F401
     DatasetVersion,
     GovernanceActivity,
 )
+
+from labelos_database.provenance_models import (  # noqa: E402, F401
+    ProvenanceEdge,
+    ProvenanceRecord,
+    ProvenanceTransformation,
+)

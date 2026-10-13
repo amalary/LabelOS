@@ -37,6 +37,15 @@ from labelos_api.governance import (
     VersionState,
     VersionTransition,
 )
+from labelos_api.provenance import (
+    ProvenanceGraph,
+    RawRecordCreate,
+    RecordTransformationCreate,
+    TransformationResult,
+)
+from labelos_api.provenance import (
+    RecordResponse as ProvenanceRecordResponse,
+)
 from labelos_api.services.governance_service import (
     GovernanceConflict,
     GovernanceError,
@@ -44,6 +53,7 @@ from labelos_api.services.governance_service import (
     GovernanceNotFound,
     GovernanceService,
 )
+from labelos_api.services.provenance_service import ProvenanceService
 
 router = APIRouter(prefix="/workspaces/{workspace_id}/governance", tags=["governance"])
 
@@ -55,7 +65,7 @@ async def service(
 ):
     """One transaction for state, permanent audit and outbox; never partial writes."""
     try:
-        yield GovernanceService(session, workspace_id, actor=context)
+        yield ProvenanceService(session, workspace_id, actor=context)
         await session.commit()
     except (GovernanceError, IntegrityError) as exc:
         await session.rollback()
@@ -74,8 +84,54 @@ async def service(
 
 
 Service = Annotated[GovernanceService, Depends(service, scope="function")]
+Provenance = Annotated[ProvenanceService, Depends(service, scope="function")]
 Limit = Annotated[int, Query(ge=1, le=500)]
 Offset = Annotated[int, Query(ge=0)]
+
+
+@router.post(
+    "/provenance/records", response_model=ProvenanceRecordResponse, status_code=201
+)
+async def register_raw_record(payload: RawRecordCreate, service: Provenance):
+    return await service.register_raw(payload)
+
+
+@router.post(
+    "/provenance/transformations", response_model=TransformationResult, status_code=201
+)
+async def transform_records(payload: RecordTransformationCreate, service: Provenance):
+    return await service.transform(payload)
+
+
+@router.get("/provenance/records", response_model=list[ProvenanceRecordResponse])
+async def provenance_records(
+    service: Provenance,
+    artist_id: UUID | None = None,
+    observation_id: UUID | None = None,
+    limit: Limit = 100,
+    offset: Offset = 0,
+):
+    return await service.records(
+        artist_id=artist_id, observation_id=observation_id, limit=limit, offset=offset
+    )
+
+
+@router.get("/provenance/records/{record_id}/lineage", response_model=ProvenanceGraph)
+async def traverse_provenance(
+    record_id: UUID,
+    service: Provenance,
+    direction: str = "ancestors",
+    max_depth: Annotated[int, Query(ge=1, le=100)] = 50,
+    max_nodes: Annotated[int, Query(ge=1, le=1000)] = 1000,
+    include_source_details: bool = False,
+):
+    return await service.traverse(
+        record_id,
+        direction=direction,
+        max_depth=max_depth,
+        max_nodes=max_nodes,
+        include_source_details=include_source_details,
+    )
 
 
 class RecordResponse(BaseModel):
