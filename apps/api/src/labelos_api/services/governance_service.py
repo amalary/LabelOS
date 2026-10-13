@@ -38,6 +38,7 @@ from labelos_api.governance import (
     Datasheet,
     DocumentationCreate,
     DocumentationTransition,
+    SourceRecord,
     SourceRegistration,
     TransformationCreate,
     VersionCreate,
@@ -72,6 +73,26 @@ def _utc(value):
 class GovernanceService:
     """Shared boundary for departments. An explicit actor is always required."""
 
+    _read_filters = {
+        Dataset: frozenset({"provider_id", "owner_department"}),
+        DatasetVersion: frozenset({"dataset_id", "state"}),
+        DatasetDocumentation: frozenset({"version_id", "state"}),
+        CollectionRun: frozenset(
+            {
+                "documentation_id",
+                "source_id",
+                "version_id",
+                "job_id",
+                "retry_of_id",
+                "status",
+            }
+        ),
+        DatasetTransformation: frozenset({"output_version_id"}),
+        DatasetLineage: frozenset({"transformation_id", "input_version_id"}),
+        GovernanceActivity: frozenset({"entity_id"}),
+        AnalyticsProvider: frozenset(),
+    }
+
     def __init__(
         self,
         session: AsyncSession,
@@ -86,8 +107,8 @@ class GovernanceService:
         self.actor = actor
         self._authorized_actor = None
 
-    async def authorize(self, *, write=False):
-        decision = await authorization_service.decide_capability(
+    async def _decision(self, *, write=False):
+        return await authorization_service.decide_capability(
             self.session,
             actor=self.actor,
             workspace=self.workspace_id,
@@ -100,9 +121,31 @@ class GovernanceService:
                 workspace_id=self.workspace_id,
             ),
         )
+
+    async def authorize(self, *, write=False):
+        decision = await self._decision(write=write)
         if not decision.allowed:
             raise GovernanceForbidden(decision.reason)
         self._authorized_actor = decision.actor
+
+    @staticmethod
+    def _source_record(row, *, details=False):
+        result = SourceRecord.model_validate(row)
+        return (
+            result
+            if details
+            else result.model_copy(update={"external_account_id": None})
+        )
+
+    async def _read_result(self, model, rows):
+        if model is AnalyticsProvider:
+            details = (await self._decision(write=True)).allowed
+            return [self._source_record(row, details=details) for row in rows]
+        return rows
+
+    def _require_read_model(self, model):
+        if model not in self._read_filters:
+            raise GovernanceError("Unsupported governance resource")
 
     def actor_identity(self):
         user = (
@@ -167,7 +210,7 @@ class GovernanceService:
                 raise GovernanceConflict(
                     "Source key is already registered with different attributes"
                 )
-            return existing
+            return self._source_record(existing, details=True)
         source = await analytics.create_provider(
             self.session,
             self.workspace_id,
@@ -176,7 +219,8 @@ class GovernanceService:
                 "metadata_json": {},
             },
         )
-        return await self._record("source.registered", source)
+        await self._record("source.registered", source)
+        return self._source_record(source, details=True)
 
     async def create_dataset(self, payload: DatasetCreate):
         await self.authorize(write=True)
@@ -242,6 +286,12 @@ class GovernanceService:
         return version
 
     async def latest_documentation(self, version_id):
+        await self.authorize()
+        await self._load(DatasetVersion, version_id)
+        return await self._latest_documentation(version_id)
+
+    async def _latest_documentation(self, version_id):
+        """Internal lookup after the operation has authorized read or write access."""
         return await self.session.scalar(
             select(DatasetDocumentation)
             .where(
@@ -255,7 +305,7 @@ class GovernanceService:
     async def document_version(self, version_id: UUID, payload: DocumentationCreate):
         await self.authorize(write=True)
         await self._draft_version(version_id)
-        previous = await self.latest_documentation(version_id)
+        previous = await self._latest_documentation(version_id)
         revision = previous.revision if previous else 0
         if payload.expected_revision != revision:
             raise GovernanceConflict("Documentation revision changed")
@@ -292,7 +342,7 @@ class GovernanceService:
     ):
         await self.authorize(write=True)
         await self._draft_version(version_id)
-        previous = await self.latest_documentation(version_id)
+        previous = await self._latest_documentation(version_id)
         if previous is None:
             raise GovernanceNotFound("No dataset documentation")
         if payload.expected_revision != previous.revision:
@@ -333,7 +383,7 @@ class GovernanceService:
         version = await self._load(DatasetVersion, document.version_id, lock=True)
         if version.state == "archived":
             raise GovernanceConflict("Archived versions cannot start production runs")
-        latest = await self.latest_documentation(document.version_id)
+        latest = await self._latest_documentation(document.version_id)
         if latest is None or latest.id != document.id:
             raise GovernanceConflict("Production runs require the latest documentation")
         result = validate_production(
@@ -511,17 +561,9 @@ class GovernanceService:
 
     async def list_records(self, model, *, limit=100, offset=0, **filters):
         await self.authorize()
-        if model not in {
-            Dataset,
-            DatasetVersion,
-            DatasetDocumentation,
-            CollectionRun,
-            DatasetTransformation,
-            DatasetLineage,
-            GovernanceActivity,
-            AnalyticsProvider,
-        }:
-            raise GovernanceError("Unsupported governance resource")
+        self._require_read_model(model)
+        if filters.keys() - self._read_filters[model]:
+            raise GovernanceError("Unsupported governance filter")
         if not 1 <= limit <= 500 or offset < 0:
             raise GovernanceError("Invalid pagination")
         query = select(model).where(model.organization_id == self.workspace_id)
@@ -533,20 +575,23 @@ class GovernanceService:
             if model is DatasetDocumentation
             else (model.created_at, model.id)
         )
-        return list(
+        rows = list(
             await self.session.scalars(
                 query.order_by(*ordering).limit(limit).offset(offset)
             )
         )
+        return await self._read_result(model, rows)
 
     async def get_record(self, model, identifier):
         await self.authorize()
-        return await self._load(model, identifier)
+        self._require_read_model(model)
+        rows = await self._read_result(model, [await self._load(model, identifier)])
+        return rows[0]
 
     async def eligibility(self, version_id: UUID):
         await self.authorize()
         version = await self._load(DatasetVersion, version_id)
-        document = await self.latest_documentation(version_id)
+        document = await self._latest_documentation(version_id)
         if not document:
             raise GovernanceNotFound("No dataset documentation")
         result = validate_production(

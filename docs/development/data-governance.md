@@ -88,6 +88,44 @@ owner/admin roles receive both; member, A&R, manager, marketing, legal and finan
 roles receive view. Custom roles can delegate either using existing role tools.
 Write permission alone does not implicitly grant read permission.
 
+All public service reads, including `latest_documentation`, enforce
+`governance.view` using `AuthorizationService.decide_capability`. Internal
+documentation lookups run only after the enclosing read or mutation authorizes
+its capability. Generic reads accept only the governance model allowlist; they
+cannot retrieve artists, credentials, or raw provenance records under a governance
+grant. Record lineage uses its dedicated service and redacted response contracts.
+
+| Action                                                                                                                             | Required capabilities                     |
+| ---------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------- |
+| Read datasets, versions, documentation, runs, activity, or redacted lineage                                                        | `governance.view`                         |
+| Register sources, create datasets/versions, author/validate/publish documentation, finalize/archive versions, collect or transform | `governance.manage`                       |
+| Read restricted source account IDs or request lineage source locators/hashes                                                       | `governance.view` and `governance.manage` |
+
+The A&R capabilities (`ar.scouting.*`, `ar.evaluation.*`, `ar.signing.approve`)
+and Analytics capabilities (`analytics.view`, `analytics.create`) do not substitute
+for governance grants. Role names or claims alone cannot authorize an operation;
+the central resolver reads active workspace memberships and their persisted grants.
+Dataset department labels remain descriptive, so shared governance can be used
+across departments without granting unrelated department operations.
+
+Source operations return an explicit `SourceRecord` projection rather than an ORM
+provider. Provider metadata and credential-bearing relationships are never exposed
+through governance, including to managers. Read-only viewers receive a null
+`external_account_id`; authorized managers receive the account identifier. This
+projection does not modify the canonical Analytics provider. Source registration
+rejects undeclared metadata/credential fields, and validation errors omit submitted
+values. Arbitrary prose still must not contain secrets: governance is not a secret
+store or a general-purpose secret detector.
+
+Workspace-scoped loads validate local resource IDs; composite foreign keys and
+database guards also enforce nested ownership. Missing and foreign IDs have the
+same 404 result, while collection filters over foreign IDs return no matching rows.
+External `job_id`, `source_reference`, and `cursor_reference` UUIDs are opaque
+adapter references, not local scheduling-job or credential access grants. Adapters
+must independently authorize their external stores before resolving those IDs.
+Sensitive mutations retain their actor/action/entity audit and identifier-only
+outbox event in the same transaction; rejected writes create neither.
+
 ## A&R datasheets and review lifecycle
 
 The existing `Datasheet` contract now covers all A&R documentation sections:

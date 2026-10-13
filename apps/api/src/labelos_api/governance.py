@@ -4,7 +4,7 @@ Only documentation and non-sensitive provenance belong here. Provider records,
 credentials, raw payloads and raw error messages belong outside these contracts.
 """
 
-from datetime import UTC, date
+from datetime import UTC, date, datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -158,6 +158,19 @@ class SourceRegistration(Contract):
     external_account_id: Annotated[str, Field(min_length=1, max_length=255)] | None = (
         None
     )
+
+
+class SourceRecord(BaseModel):
+    """Governance projection: provider metadata and credentials never cross here."""
+
+    model_config = ConfigDict(from_attributes=True, frozen=True)
+    id: UUID
+    organization_id: UUID
+    created_at: datetime
+    key: str
+    display_name: str
+    provider_type: str
+    external_account_id: str | None = None
 
 
 class DatasetCreate(Contract):
