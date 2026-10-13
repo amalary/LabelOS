@@ -1,5 +1,11 @@
 # A&R provider adapter contracts
 
+Prompt 11 adds the [public music adapter suite](public-music-providers.md).
+The following describes the original Prompt 10 boundary; adapters remain explicitly
+composed. `SourceProvenance` now also accepts optional source/attribution/license
+links, bounded provider fields and an expiry timestamp. Raw vendor payloads remain
+outside the normalized contract.
+
 `apps/api/src/labelos_api/research` defines the version-one boundary for future
 A&R research and discovery integrations. It includes no vendor implementation,
 automatic registration, API route, worker, database migration or live collection.

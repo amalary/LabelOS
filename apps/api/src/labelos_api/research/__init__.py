@@ -1,1 +1,1 @@
-"""A&R research provider contracts; no live providers are registered here."""
+"""A&R research contracts and adapters; composition is explicit, never automatic."""

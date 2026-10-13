@@ -136,3 +136,10 @@ pnpm db:migrate
 pnpm db:migration -- -m "describe change"
 pnpm db:rollback
 ```
+
+## Public music research adapters
+
+See the [A&R provider suite, capability matrix and configuration guide](../../docs/development/public-music-providers.md)
+for the explicitly composed MusicBrainz, YouTube, SoundCloud, Last.fm, Songkick,
+Wikidata and policy-blocked Spotify adapters. Importing them does not enable live
+collection.

@@ -38,13 +38,19 @@ REQUESTS = {
 
 
 class ResearchProviderContractTests:
+    def request_for(self, client, operation):
+        """Override for provider-local ID, metric and catalog resource syntax."""
+        return REQUESTS[operation]
+
     @pytest.mark.parametrize("operation", REQUESTS)
     def test_success_contract(self, provider_case, operation):
         client, context = provider_case("success")
         if operation not in client.descriptor.capabilities:
             with pytest.raises(ProviderError) as caught:
                 asyncio.run(
-                    getattr(client, operation)(REQUESTS[operation], context=context)
+                    getattr(client, operation)(
+                        self.request_for(client, operation), context=context
+                    )
                 )
             assert (
                 caught.value.failure.details.code
@@ -52,7 +58,9 @@ class ResearchProviderContractTests:
             )
             return
         result = asyncio.run(
-            getattr(client, operation)(REQUESTS[operation], context=context)
+            getattr(client, operation)(
+                self.request_for(client, operation), context=context
+            )
         )
         assert result.context == context
         items = (
@@ -82,7 +90,9 @@ class ResearchProviderContractTests:
             pytest.skip("Adapter does not declare this operation")
         with pytest.raises(ProviderError) as caught:
             asyncio.run(
-                getattr(client, operation)(REQUESTS[operation], context=context)
+                getattr(client, operation)(
+                    self.request_for(client, operation), context=context
+                )
             )
         error = caught.value
         assert error.failure.details.code == code

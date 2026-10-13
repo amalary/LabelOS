@@ -7,6 +7,7 @@ are opaque UUIDs compatible with provenance.RawRecordCreate, not source URLs.
 from datetime import date
 from decimal import Decimal
 from typing import Annotated, Literal
+from urllib.parse import urlsplit
 from uuid import UUID
 
 from pydantic import (
@@ -100,10 +101,43 @@ class CollectionContext(Contract):
     dataset_version_id: UUID
 
 
+class ProviderField(Contract):
+    """Allowlisted provider facts, not an unbounded raw vendor payload."""
+
+    key: Key
+    value: Text
+
+
 class SourceProvenance(Contract):
     context: CollectionContext
     source_reference: UUID
     collected_at: AwareDatetime
+    source_url: Text | None = None
+    attribution: Text | None = None
+    license_url: Text | None = None
+    provider_fields: tuple[ProviderField, ...] = Field(default=(), max_length=100)
+    expires_at: AwareDatetime | None = None
+
+    @model_validator(mode="after")
+    def public_sources(self):
+        for value in (self.source_url, self.license_url):
+            if value is None:
+                continue
+            url = urlsplit(value)
+            if (
+                url.scheme != "https"
+                or not url.hostname
+                or url.username is not None
+                or url.password is not None
+                or url.query
+                or url.fragment
+            ):
+                raise ValueError(
+                    "Source links must be public HTTPS URLs without queries"
+                )
+        if self.expires_at is not None and self.expires_at <= self.collected_at:
+            raise ValueError("Expiry must follow collection")
+        return self
 
 
 class ProviderConfiguration(Contract):
