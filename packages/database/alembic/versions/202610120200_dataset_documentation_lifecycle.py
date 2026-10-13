@@ -45,5 +45,12 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    if op.get_bind().scalar(
+        sa.text(
+            "SELECT 1 FROM dataset_documentation WHERE state != 'draft' "
+            "OR (authored_revision IS NOT NULL AND authored_revision != revision) LIMIT 1"
+        )
+    ):
+        raise RuntimeError("Documentation review history prevents downgrade")
     op.drop_column("dataset_documentation", "authored_revision")
     op.drop_column("dataset_documentation", "state")

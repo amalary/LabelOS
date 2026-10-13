@@ -446,6 +446,21 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     bind = op.get_bind()
+    # Downgrades are administrative operations, but must not silently erase
+    # immutable evidence or revoke grants before discovering retained history.
+    if any(
+        bind.scalar(sa.text(f"SELECT 1 FROM {table} LIMIT 1"))
+        for table in (
+            "governance_activity",
+            "dataset_lineage",
+            "dataset_transformations",
+            "collection_runs",
+            "dataset_documentation",
+            "dataset_versions",
+            "datasets",
+        )
+    ):
+        raise RuntimeError("Governance history prevents downgrade")
     identifiers = sa.select(capabilities.c.id).where(
         capabilities.c.key.in_(("governance.view", "governance.manage"))
     )

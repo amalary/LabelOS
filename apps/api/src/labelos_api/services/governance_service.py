@@ -21,6 +21,8 @@ from labelos_database.models import (
     User,
 )
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from labelos_api.authorization import (
@@ -202,6 +204,34 @@ class GovernanceService:
         existing = await analytics.get_provider_by_key(
             self.session, self.workspace_id, payload.key
         )
+        if existing is None:
+            # The canonical registry is also written by Analytics. Let its unique
+            # constraint arbitrate races without aborting the caller transaction.
+            # A conflict-safe insert also avoids releasing a first-write SQLite
+            # savepoint, which can commit independently in legacy transaction mode.
+            insert = (
+                sqlite_insert
+                if self.session.get_bind().dialect.name == "sqlite"
+                else pg_insert
+            )
+            source = await self.session.scalar(
+                insert(AnalyticsProvider)
+                .values(
+                    organization_id=self.workspace_id,
+                    **payload.model_dump(),
+                    metadata_json={},
+                )
+                .on_conflict_do_nothing(index_elements=["organization_id", "key"])
+                .returning(AnalyticsProvider)
+            )
+            if source is not None:
+                await self._record("source.registered", source)
+                return self._source_record(source, details=True)
+            existing = await analytics.get_provider_by_key(
+                self.session, self.workspace_id, payload.key
+            )
+            if existing is None:
+                raise GovernanceConflict("Source registration changed; retry")
         if existing:
             if any(
                 getattr(existing, name) != getattr(payload, name)
@@ -211,16 +241,6 @@ class GovernanceService:
                     "Source key is already registered with different attributes"
                 )
             return self._source_record(existing, details=True)
-        source = await analytics.create_provider(
-            self.session,
-            self.workspace_id,
-            {
-                **payload.model_dump(),
-                "metadata_json": {},
-            },
-        )
-        await self._record("source.registered", source)
-        return self._source_record(source, details=True)
 
     async def create_dataset(self, payload: DatasetCreate):
         await self.authorize(write=True)

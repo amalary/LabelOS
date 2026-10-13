@@ -456,7 +456,9 @@ def test_migration_roundtrip_and_schema_parity(database_test_engine):
     assert tracking.down_revision == versioning.revision
     provenance = scripts.get_revision("202610120500")
     assert provenance.down_revision == tracking.revision
-    assert scripts.get_current_head() == provenance.revision
+    audit = scripts.get_revision("202610130100")
+    assert audit.down_revision == provenance.revision
+    assert scripts.get_current_head() == audit.revision
     assert revision.module.guard_statements("postgresql") == guard_statements(
         "postgresql", versioning=False, collection_tracking=False
     )
@@ -473,6 +475,7 @@ def test_migration_roundtrip_and_schema_parity(database_test_engine):
         Base.metadata.create_all(conn)
         seed_system_roles_and_capabilities(conn)
         with Operations.context(MigrationContext.configure(conn)):
+            audit.module.downgrade()
             provenance.module.downgrade()
             tracking.module.downgrade()
             versioning.module.downgrade()
@@ -483,6 +486,7 @@ def test_migration_roundtrip_and_schema_parity(database_test_engine):
             versioning.module.upgrade()
             tracking.module.upgrade()
             provenance.module.upgrade()
+            audit.module.upgrade()
             names = {
                 "datasets",
                 "dataset_versions",
@@ -517,6 +521,7 @@ def test_migration_roundtrip_and_schema_parity(database_test_engine):
                 .all()
             )
             assert grants == ["admin", "owner"]
+            audit.module.downgrade()
             provenance.module.downgrade()
             tracking.module.downgrade()
             versioning.module.downgrade()
@@ -527,6 +532,7 @@ def test_migration_roundtrip_and_schema_parity(database_test_engine):
             versioning.module.upgrade()
             tracking.module.upgrade()
             provenance.module.upgrade()
+            audit.module.upgrade()
 
     async def run():
         async with database_test_engine.begin() as conn:

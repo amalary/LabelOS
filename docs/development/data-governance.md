@@ -290,6 +290,13 @@ provider adapters, metric definitions, or backfill unreviewed production approva
 
 ## Verification
 
+The [Prompt 9 foundation audit](governance-foundation-audit.md) records findings,
+fixes, PostgreSQL evidence, and the approval boundary before provider work.
+Migration `202610130100` adds governance/provenance lookup indexes. Early
+governance downgrades now refuse to discard retained evidence or populated
+review/version metadata before changing schema; populated history requires a
+forward repair rather than a destructive rollback.
+
 Run `python -m pytest` from `apps/api`. The governance tests cover contracts,
 eligibility/revocation, lifecycle, immutable history, tenant FKs, lineage, shared
 providers, API authorization, audit/outbox rollback and migration schema parity.

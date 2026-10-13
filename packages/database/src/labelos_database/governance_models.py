@@ -45,6 +45,7 @@ class Dataset(Base, GovernanceRecord):
             ondelete="RESTRICT",
         ),
         Index("ix_datasets_organization_id", "organization_id"),
+        Index("ix_datasets_provider_id", "provider_id"),
     )
 
 
@@ -68,6 +69,12 @@ class DatasetVersion(Base, GovernanceRecord):
     __table_args__ = (
         UniqueConstraint("id", "organization_id"),
         UniqueConstraint("dataset_id", "version_key"),
+        Index(
+            "ix_dataset_versions_workspace_history",
+            "organization_id",
+            "created_at",
+            "id",
+        ),
         ForeignKeyConstraint(
             ["dataset_id", "organization_id"],
             ["datasets.id", "datasets.organization_id"],
@@ -201,6 +208,7 @@ class CollectionRun(Base, GovernanceRecord):
             name="failure_error",
         ),
         Index("ix_collection_runs_organization_id", "organization_id"),
+        Index("ix_collection_runs_documentation_id", "documentation_id"),
     )
 
 
@@ -215,6 +223,7 @@ class DatasetTransformation(Base, GovernanceRecord):
     __table_args__ = (
         UniqueConstraint("id", "organization_id"),
         UniqueConstraint("output_version_id"),
+        Index("ix_dataset_transformations_collection_run_id", "collection_run_id"),
         ForeignKeyConstraint(
             ["output_version_id", "organization_id"],
             ["dataset_versions.id", "dataset_versions.organization_id"],
@@ -258,6 +267,13 @@ class GovernanceActivity(Base, GovernanceRecord):
     actor_key: Mapped[str] = mapped_column(String(255))
     __table_args__ = (
         Index("ix_governance_activity_organization_id", "organization_id"),
+        Index(
+            "ix_governance_activity_entity_history",
+            "organization_id",
+            "entity_id",
+            "created_at",
+            "id",
+        ),
     )
 
 

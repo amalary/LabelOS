@@ -43,6 +43,7 @@ class ProvenanceTransformation(Base, GovernanceRecord):
         ),
         CheckConstraint("length(trim(transformation_version)) > 0", name="version"),
         Index("ix_provenance_transformations_version_id", "version_id"),
+        Index("ix_provenance_transformations_collection_run_id", "collection_run_id"),
     )
 
 
@@ -80,6 +81,14 @@ class ProvenanceRecord(Base, GovernanceRecord):
             "ix_provenance_records_observation_id", "organization_id", "observation_id"
         ),
         Index("ix_provenance_records_transformation_id", "transformation_id"),
+        Index("ix_provenance_records_version_id", "version_id"),
+        Index("ix_provenance_records_collection_run_id", "collection_run_id"),
+        Index(
+            "ix_provenance_records_workspace_history",
+            "organization_id",
+            "created_at",
+            "id",
+        ),
     )
 
 

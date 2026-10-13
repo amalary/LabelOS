@@ -85,6 +85,16 @@ def upgrade():
 
 
 def downgrade():
+    if op.get_bind().scalar(
+        sa.text(
+            "SELECT 1 FROM dataset_versions WHERE state != 'draft' "
+            "OR schema_version IS NOT NULL OR data_fingerprint IS NOT NULL "
+            "OR collection_start IS NOT NULL OR collection_end IS NOT NULL "
+            "OR source_references IS NOT NULL OR parent_version_id IS NOT NULL "
+            "OR finalized_at IS NOT NULL OR archived_at IS NOT NULL LIMIT 1"
+        )
+    ):
+        raise RuntimeError("Dataset version history prevents downgrade")
     replace_guards(OLD_GUARDS)
     for column in (
         "archived_at",
