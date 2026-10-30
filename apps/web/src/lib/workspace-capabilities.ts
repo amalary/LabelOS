@@ -256,12 +256,13 @@ export function replaceMemberWorkspaceRoles(
   workspaceId: string,
   memberId: string,
   roleIds: string[],
+  departmentAccess?: string[],
 ): Promise<WorkspaceRoleAssignmentsList> {
   return workspaceCapabilityJson<WorkspaceRoleAssignmentsList>(
     `/api/workspaces/${workspaceId}/members/${memberId}/roles`,
     {
       method: "PUT",
-      body: JSON.stringify({ role_ids: roleIds }),
+      body: JSON.stringify({ role_ids: roleIds, department_access: departmentAccess }),
     },
   ).then((result) => {
     invalidateWorkspaceCapabilityCache(

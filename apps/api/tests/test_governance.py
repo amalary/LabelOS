@@ -458,7 +458,11 @@ def test_migration_roundtrip_and_schema_parity(database_test_engine):
     assert provenance.down_revision == tracking.revision
     audit = scripts.get_revision("202610130100")
     assert audit.down_revision == provenance.revision
-    assert scripts.get_current_head() == audit.revision
+    quota = scripts.get_revision("202610270100")
+    assert quota.down_revision == audit.revision
+    shortlist = scripts.get_revision("202610270200")
+    assert shortlist.down_revision == quota.revision
+    assert scripts.get_current_head() == shortlist.revision
     assert revision.module.guard_statements("postgresql") == guard_statements(
         "postgresql", versioning=False, collection_tracking=False
     )

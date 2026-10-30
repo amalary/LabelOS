@@ -3838,3 +3838,5 @@ from labelos_database.provenance_models import (  # noqa: E402, F401
     ProvenanceRecord,
     ProvenanceTransformation,
 )
+
+from labelos_database.research_models import YouTubeQuotaBucket  # noqa: E402, F401

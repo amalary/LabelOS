@@ -930,6 +930,14 @@ def _bulk_error_code(exc: AnalyticsServiceError) -> str:
     return "analytics_error"
 
 
+def _require_storable_provider(metric_definition):
+    if metric_definition.provider.key.lower() == "youtube":
+        raise AnalyticsRelationshipError(
+            "YouTube research is display-only; analytics retention requires "
+            "a separately approved policy and lifecycle"
+        )
+
+
 async def _create_observation_result_uncommitted(
     session: AsyncSession,
     workspace_id: UUID,
@@ -942,6 +950,7 @@ async def _create_observation_result_uncommitted(
     )
     if metric_definition is None:
         raise AnalyticsNotFoundError("Metric definition not found")
+    _require_storable_provider(metric_definition)
 
     target_values = _target_values(payload)
     if target_values["target_type"] == "workspace":
@@ -1082,6 +1091,8 @@ async def ingest_observations_bulk(
                 if metric_definition is None:
                     raise AnalyticsNotFoundError("Metric definition not found")
                 metric_definitions[payload.metric_definition_id] = metric_definition
+
+            _require_storable_provider(metric_definition)
 
             idempotency_key = _normalize_optional_text(payload.idempotency_key)
             if idempotency_key is not None:

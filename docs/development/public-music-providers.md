@@ -5,8 +5,10 @@ for endpoint, licensing, authentication and quota sources, and the
 [unsupported-feature report](public-music-unsupported-features.md).
 
 The implementation lives in `apps/api/src/labelos_api/research/adapters` and uses
-the [Prompt 10 contracts](research-provider-contracts.md). There is no automatic
-startup registration, collection worker, API route, database write or live test.
+the [Prompt 10 contracts](research-provider-contracts.md). YouTube is now exposed
+through the authenticated [research API](youtube-research-api.md). Other providers
+still require explicit composition. There is no collection worker or automatic
+provider-data persistence.
 Every outbound request uses a fixed official HTTPS API origin and GET. No HTML
 scraping, alternate keys, CAPTCHA solving, proxy rotation or authentication bypass
 is implemented. Redirects are not followed.

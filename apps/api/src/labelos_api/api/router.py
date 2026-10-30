@@ -18,6 +18,7 @@ from labelos_api.api.v1.profiles import router as profiles_router
 from labelos_api.api.v1.publications import router as publications_router
 from labelos_api.api.v1.realtime import router as realtime_router
 from labelos_api.api.v1.scheduling import router as scheduling_router
+from labelos_api.api.v1.scouting import router as scouting_router
 from labelos_api.api.v1.social_account_connections import (
     oauth_router as social_account_connections_oauth_router,
 )
@@ -26,6 +27,7 @@ from labelos_api.api.v1.social_account_connections import (
 )
 from labelos_api.api.v1.status import router as status_router
 from labelos_api.api.v1.webhooks import router as webhooks_router
+from labelos_api.api.v1.youtube_research import router as youtube_research_router
 
 api_router = APIRouter()
 api_router.include_router(governance_router)
@@ -50,3 +52,5 @@ api_router.include_router(social_account_connections_oauth_router)
 api_router.include_router(social_account_connections_router)
 api_router.include_router(status_router)
 api_router.include_router(webhooks_router)
+api_router.include_router(youtube_research_router)
+api_router.include_router(scouting_router)
