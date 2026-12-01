@@ -3536,10 +3536,12 @@ class AnalyticsProvider(Base, TimestampMixin, OrganizationOwnedMixin):
     )
     metric_definitions: Mapped[list["AnalyticsMetricDefinition"]] = relationship(
         back_populates="provider",
+        foreign_keys="AnalyticsMetricDefinition.provider_id",
         cascade="all, delete-orphan",
     )
     observations: Mapped[list["AnalyticsObservation"]] = relationship(
         back_populates="provider",
+        foreign_keys="AnalyticsObservation.provider_id",
     )
 
     @validates("key", "display_name", "provider_type")
@@ -3602,14 +3604,20 @@ class AnalyticsMetricDefinition(Base, TimestampMixin, OrganizationOwnedMixin):
         server_default="{}",
     )
 
+    contract_version: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    contract: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
+
     organization: Mapped[Organization] = relationship(
         back_populates="analytics_metric_definitions"
     )
     provider: Mapped[AnalyticsProvider] = relationship(
-        back_populates="metric_definitions"
+        back_populates="metric_definitions", foreign_keys=[provider_id]
     )
     observations: Mapped[list["AnalyticsObservation"]] = relationship(
         back_populates="metric_definition",
+        foreign_keys="AnalyticsObservation.metric_definition_id",
         cascade="all, delete-orphan",
     )
 
@@ -3627,9 +3635,25 @@ class AnalyticsMetricDefinition(Base, TimestampMixin, OrganizationOwnedMixin):
 
     __table_args__ = (
         UniqueConstraint(
+            "id",
+            "organization_id",
+            "provider_id",
+            name="uq_analytics_metric_owner_provider",
+        ),
+        ForeignKeyConstraint(
+            ["provider_id", "organization_id"],
+            ["analytics_providers.id", "analytics_providers.organization_id"],
+            name="fk_analytics_metric_provider_owner",
+        ),
+        CheckConstraint(
+            "(contract_version=0 AND contract IS NULL) OR (contract_version>0 AND contract IS NOT NULL)",
+            name="analytics_contract_shape",
+        ),
+        UniqueConstraint(
             "organization_id",
             "provider_id",
             "key",
+            "contract_version",
             name="uq_analytics_metric_definitions_workspace_provider_key",
         ),
         Index("ix_analytics_metric_definitions_organization_id", "organization_id"),
@@ -3696,13 +3720,35 @@ class AnalyticsObservation(Base, TimestampMixin, OrganizationOwnedMixin):
         server_default="{}",
     )
 
+    source_binding: Mapped[str | None] = mapped_column(String(255))
+    period_end: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    value_status: Mapped[str] = mapped_column(
+        String(20), nullable=False, default="known", server_default="known"
+    )
+    canonicalization_version: Mapped[int | None] = mapped_column(Integer)
+    sample_key: Mapped[str | None] = mapped_column(String(64))
+    content_hash: Mapped[str | None] = mapped_column(String(64))
+    revision: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default="1"
+    )
+    is_current: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=true()
+    )
+    supersedes_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("analytics_observations.id")
+    )
+    correction_reason: Mapped[str | None] = mapped_column(String(1000))
+    corrected_by_id: Mapped[UUID | None] = mapped_column(ForeignKey("users.id"))
+
     organization: Mapped[Organization] = relationship(
         back_populates="analytics_observations"
     )
     metric_definition: Mapped[AnalyticsMetricDefinition] = relationship(
-        back_populates="observations"
+        back_populates="observations", foreign_keys=[metric_definition_id]
     )
-    provider: Mapped[AnalyticsProvider] = relationship(back_populates="observations")
+    provider: Mapped[AnalyticsProvider] = relationship(
+        back_populates="observations", foreign_keys=[provider_id]
+    )
     artist_profile: Mapped[ArtistProfile | None] = relationship(
         back_populates="analytics_observations"
     )
@@ -3729,6 +3775,39 @@ class AnalyticsObservation(Base, TimestampMixin, OrganizationOwnedMixin):
         return _json_object(value, key)
 
     __table_args__ = (
+        UniqueConstraint("id", "organization_id", name="uq_analytics_observation_owner"),
+        ForeignKeyConstraint(
+            ["metric_definition_id", "organization_id", "provider_id"],
+            [
+                "analytics_metric_definitions.id",
+                "analytics_metric_definitions.organization_id",
+                "analytics_metric_definitions.provider_id",
+            ],
+            name="fk_analytics_observation_metric_owner",
+        ),
+        ForeignKeyConstraint(
+            ["provider_id", "organization_id"],
+            ["analytics_providers.id", "analytics_providers.organization_id"],
+            name="fk_analytics_observation_provider_owner",
+        ),
+        CheckConstraint(
+            "revision >= 1 AND ((revision=1 AND supersedes_id IS NULL AND correction_reason IS NULL AND corrected_by_id IS NULL) OR (revision>1 AND supersedes_id IS NOT NULL AND correction_reason IS NOT NULL AND corrected_by_id IS NOT NULL))",
+            name="analytics_revision_shape",
+        ),
+        UniqueConstraint(
+            "organization_id",
+            "sample_key",
+            "revision",
+            name="uq_analytics_sample_revision",
+        ),
+        Index(
+            "uq_analytics_current_sample",
+            "organization_id",
+            "sample_key",
+            unique=True,
+            postgresql_where=is_current.is_(True),
+            sqlite_where=is_current.is_(True),
+        ),
         UniqueConstraint(
             "organization_id",
             "provider_id",
@@ -3813,6 +3892,16 @@ class TeamSetting(Base, TimestampMixin, OrganizationOwnedMixin):
 
 
 # Register delivery storage after its canonical scheduling/content dependencies.
+from labelos_database.ingestion_models import (  # noqa: E402, F401
+    AnalyticsConnection,
+    AnalyticsGovernedRun,
+    AnalyticsIngestionAttempt,
+    AnalyticsIngestionRecord,
+    AnalyticsIngestionRun,
+    AnalyticsObservationRetention,
+    AnalyticsYouTubeBinding,
+)
+
 from labelos_database.publishing_models import (  # noqa: F401
     Publication,
     PublicationAction,

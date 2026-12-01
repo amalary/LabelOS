@@ -452,7 +452,7 @@ def test_full_migration_upgrade_downgrade_reupgrade(database_test_engine):
     scripts = ScriptDirectory.from_config(
         Config(str(ROOT / "packages/database/alembic.ini"))
     )
-    assert scripts.get_heads() == ["202610270200"]
+    assert scripts.get_heads() == ["202611060400"]
     head = scripts.get_revision("202609151800")
     assert head.down_revision == "202609151000"
 
@@ -478,6 +478,15 @@ def test_full_migration_upgrade_downgrade_reupgrade(database_test_engine):
                         "publication_actions",
                         "publication_list_metadata",
                         "marketing_media_assets",
+                        # Later ingestion sidecars are not part of this historical
+                        # scheduling schema. to_metadata also drops their DDL gates.
+                        "analytics_connections",
+                        "analytics_ingestion_runs",
+                        "analytics_ingestion_attempts",
+                        "analytics_ingestion_records",
+                        "analytics_youtube_bindings",
+                        "analytics_governed_runs",
+                        "analytics_observation_retention",
                     }:
                         copy = table.to_metadata(baseline)
                         for index in list(copy.indexes):

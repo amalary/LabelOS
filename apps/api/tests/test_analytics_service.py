@@ -12,10 +12,13 @@ from labelos_database.models import (
     CampaignGoal,
     CampaignMilestone,
     MarketingContentItem,
+    MembershipRole,
     Organization,
+    OrganizationMembership,
     UniversalProfile,
     User,
     WorkspaceMembership,
+    WorkspacePermission,
 )
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
@@ -154,6 +157,22 @@ async def _seed_workspace_graph(session: AsyncSession) -> dict[str, object]:
             other_workspace_marketing_content_item,
         ]
     )
+    for workspace_row in (workspace, other_workspace):
+        membership = OrganizationMembership(
+            organization=workspace_row,
+            user=workspace_row.owner,
+            role=MembershipRole.owner,
+            workspace_permission=WorkspacePermission.owner,
+        )
+        WorkspaceMembership(
+            workspace=workspace_row,
+            profile=UniversalProfile(
+                user=workspace_row.owner, slug=workspace_row.slug + "-owner"
+            ),
+            organization_membership=membership,
+            status="active",
+        )
+        session.add(membership)
     await session.flush()
     return {
         "workspace": workspace,
@@ -189,6 +208,7 @@ async def _create_streams_metric(session: AsyncSession, workspace_id):
                 display_name="Internal Analytics",
             ),
         ),
+        actor=(await session.get(Organization, workspace_id)).owner_user_id,
     )
 
 
@@ -218,6 +238,7 @@ def test_analytics_service_records_historical_observations(
                     dimensions={"market": "US"},
                     idempotency_key="campaign-streams-older",
                 ),
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
             newer = await create_observation(
                 session,
@@ -230,12 +251,14 @@ def test_analytics_service_records_historical_observations(
                     value_numeric=125,
                     source_record_id="provider-row-2",
                 ),
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
             page = await list_observations(
                 session,
                 workspace.id,
                 metric_definition_id=metric.id,
                 campaign_id=campaign.id,
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
 
             return (
@@ -276,6 +299,7 @@ def test_analytics_service_deduplicates_by_workspace_provider_idempotency_key(
                     value_numeric=100,
                     idempotency_key="dup-key",
                 ),
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
             duplicate = await create_observation(
                 session,
@@ -288,8 +312,13 @@ def test_analytics_service_deduplicates_by_workspace_provider_idempotency_key(
                     value_numeric=100,
                     idempotency_key="dup-key",
                 ),
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
-            page = await list_observations(session, workspace.id)
+            page = await list_observations(
+                session,
+                workspace.id,
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
+            )
             return first.id == duplicate.id, duplicate.value_numeric, page.total
 
     assert asyncio.run(run()) == (True, Decimal("100.000000"), 1)
@@ -318,6 +347,7 @@ def test_analytics_service_rejects_idempotency_key_payload_mismatch(
                     value_numeric=100,
                     idempotency_key="mismatch-key",
                 ),
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
             try:
                 await create_observation(
@@ -331,12 +361,17 @@ def test_analytics_service_rejects_idempotency_key_payload_mismatch(
                         value_numeric=200,
                         idempotency_key="mismatch-key",
                     ),
+                    actor=(await session.get(Organization, workspace.id)).owner_user_id,
                 )
             except AnalyticsIdempotencyConflictError as exc:
                 detail = str(exc)
             else:
                 detail = None
-            page = await list_observations(session, workspace.id)
+            page = await list_observations(
+                session,
+                workspace.id,
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
+            )
             return detail, page.total
 
     assert asyncio.run(run()) == (
@@ -380,8 +415,14 @@ def test_analytics_service_bulk_ingests_all_valid_batch(
                         idempotency_key="bulk-valid-2",
                     ),
                 ],
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
-            page = await list_observations(session, workspace.id, limit=10)
+            page = await list_observations(
+                session,
+                workspace.id,
+                limit=10,
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
+            )
             return (
                 result.created_count,
                 result.existing_count,
@@ -419,6 +460,7 @@ def test_analytics_service_bulk_reuses_existing_idempotency_keys(
                     value_numeric=100,
                     idempotency_key="bulk-existing",
                 ),
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
 
             result = await ingest_observations_bulk(
@@ -442,8 +484,14 @@ def test_analytics_service_bulk_reuses_existing_idempotency_keys(
                         idempotency_key="bulk-new",
                     ),
                 ],
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
-            page = await list_observations(session, workspace.id, limit=10)
+            page = await list_observations(
+                session,
+                workspace.id,
+                limit=10,
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
+            )
             first = result.results[0].observation
             return (
                 result.created_count,
@@ -490,6 +538,7 @@ def test_analytics_service_bulk_rejects_partially_invalid_batch_without_writes(
                             idempotency_key="bulk-rollback-invalid",
                         ),
                     ],
+                    actor=(await session.get(Organization, workspace.id)).owner_user_id,
                 )
             except AnalyticsBulkIngestionError as exc:
                 errors = tuple(
@@ -497,7 +546,12 @@ def test_analytics_service_bulk_rejects_partially_invalid_batch_without_writes(
                 )
             else:
                 errors = ()
-            page = await list_observations(session, workspace.id, limit=10)
+            page = await list_observations(
+                session,
+                workspace.id,
+                limit=10,
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
+            )
             return errors, page.total
 
     assert asyncio.run(run()) == (
@@ -540,6 +594,7 @@ def test_analytics_service_bulk_rejects_duplicate_idempotency_keys_in_request(
                             idempotency_key="same-key",
                         ),
                     ],
+                    actor=(await session.get(Organization, workspace.id)).owner_user_id,
                 )
             except AnalyticsBulkIngestionError as exc:
                 errors = tuple(
@@ -547,7 +602,12 @@ def test_analytics_service_bulk_rejects_duplicate_idempotency_keys_in_request(
                 )
             else:
                 errors = ()
-            page = await list_observations(session, workspace.id, limit=10)
+            page = await list_observations(
+                session,
+                workspace.id,
+                limit=10,
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
+            )
             return errors, page.total
 
     assert asyncio.run(run()) == (
@@ -585,6 +645,7 @@ def test_analytics_service_blocks_cross_workspace_targets(
                         observed_at=datetime(2026, 8, 29, 12, 0, tzinfo=UTC),
                         value_numeric=1,
                     ),
+                    actor=(await session.get(Organization, workspace.id)).owner_user_id,
                 )
             except AnalyticsNotFoundError:
                 campaign_blocked = True
@@ -599,6 +660,7 @@ def test_analytics_service_blocks_cross_workspace_targets(
                         observed_at=datetime(2026, 8, 29, 12, 0, tzinfo=UTC),
                         value_numeric=1,
                     ),
+                    actor=(await session.get(Organization, workspace.id)).owner_user_id,
                 )
             except AnalyticsNotFoundError:
                 artist_profile_blocked = True
@@ -615,6 +677,7 @@ def test_analytics_service_blocks_cross_workspace_targets(
                         observed_at=datetime(2026, 8, 29, 12, 0, tzinfo=UTC),
                         value_numeric=1,
                     ),
+                    actor=(await session.get(Organization, workspace.id)).owner_user_id,
                 )
             except AnalyticsNotFoundError:
                 campaign_object_blocked = True
@@ -648,6 +711,7 @@ def test_analytics_service_supports_future_campaign_object_targets(
                     observed_at=datetime(2026, 8, 29, 12, 0, tzinfo=UTC),
                     value_numeric=25,
                 ),
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
             return (
                 observation.target_type,
@@ -684,6 +748,7 @@ def test_analytics_service_supports_marketing_content_campaign_object_targets(
                     value_numeric=25,
                     dimensions={"channel": "instagram"},
                 ),
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
             return (
                 observation.target_type,
@@ -726,6 +791,7 @@ def test_analytics_service_rejects_unknown_marketing_content_targets(
                         observed_at=datetime(2026, 9, 3, 12, 0, tzinfo=UTC),
                         value_numeric=1,
                     ),
+                    actor=(await session.get(Organization, workspace.id)).owner_user_id,
                 )
             except AnalyticsNotFoundError:
                 return True
@@ -760,6 +826,7 @@ def test_analytics_service_rejects_marketing_content_from_wrong_campaign(
                         observed_at=datetime(2026, 9, 3, 12, 0, tzinfo=UTC),
                         value_numeric=1,
                     ),
+                    actor=(await session.get(Organization, workspace.id)).owner_user_id,
                 )
             except AnalyticsNotFoundError:
                 return True
@@ -794,6 +861,7 @@ def test_analytics_service_rejects_marketing_content_from_wrong_workspace(
                         observed_at=datetime(2026, 9, 3, 12, 0, tzinfo=UTC),
                         value_numeric=1,
                     ),
+                    actor=(await session.get(Organization, workspace.id)).owner_user_id,
                 )
             except AnalyticsNotFoundError:
                 return True
@@ -829,6 +897,7 @@ def test_analytics_service_campaign_object_type_validation_preserves_existing_ty
                     observed_at=datetime(2026, 9, 3, 12, 0, tzinfo=UTC),
                     value_numeric=1,
                 ),
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
             milestone_observation = await create_observation(
                 session,
@@ -842,6 +911,7 @@ def test_analytics_service_campaign_object_type_validation_preserves_existing_ty
                     observed_at=datetime(2026, 9, 3, 13, 0, tzinfo=UTC),
                     value_numeric=1,
                 ),
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
             unsupported_failed = False
             try:
@@ -857,6 +927,7 @@ def test_analytics_service_campaign_object_type_validation_preserves_existing_ty
                         observed_at=datetime(2026, 9, 3, 14, 0, tzinfo=UTC),
                         value_numeric=1,
                     ),
+                    actor=(await session.get(Organization, workspace.id)).owner_user_id,
                 )
             except AnalyticsRelationshipError:
                 unsupported_failed = True
@@ -888,6 +959,7 @@ def test_analytics_service_validates_metric_value_type(
                         observed_at=datetime(2026, 8, 29, 12, 0, tzinfo=UTC),
                         value_text="not numeric",
                     ),
+                    actor=(await session.get(Organization, workspace.id)).owner_user_id,
                 )
             except AnalyticsRelationshipError:
                 return True
@@ -921,6 +993,7 @@ def test_analytics_service_exposes_reporting_query_operations(
                     observed_at=observed_at,
                     value_numeric=10,
                 ),
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
             await create_observation(
                 session,
@@ -932,6 +1005,7 @@ def test_analytics_service_exposes_reporting_query_operations(
                     observed_at=observed_at + timedelta(hours=1),
                     value_numeric=20,
                 ),
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
             await create_observation(
                 session,
@@ -943,6 +1017,7 @@ def test_analytics_service_exposes_reporting_query_operations(
                     observed_at=observed_at + timedelta(hours=2),
                     value_numeric=30,
                 ),
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
             await create_observation(
                 session,
@@ -956,20 +1031,24 @@ def test_analytics_service_exposes_reporting_query_operations(
                     observed_at=observed_at + timedelta(hours=3),
                     value_numeric=40,
                 ),
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
             workspace_page = await list_observations_by_workspace(
                 session,
                 workspace.id,
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
             artist_page = await list_observations_by_artist_profile(
                 session,
                 workspace.id,
                 artist_profile.id,
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
             campaign_page = await list_observations_by_campaign(
                 session,
                 workspace.id,
                 campaign.id,
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
             child_page = await list_observations_by_campaign_child_object(
                 session,
@@ -977,22 +1056,26 @@ def test_analytics_service_exposes_reporting_query_operations(
                 campaign.id,
                 "goal",
                 campaign_goal.id,
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
             metric_page = await list_observations_by_metric_definition(
                 session,
                 workspace.id,
                 metric.id,
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
             provider_page = await list_observations_by_provider(
                 session,
                 workspace.id,
                 metric.provider_id,
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
             date_page = await list_observations_by_date_range(
                 session,
                 workspace.id,
                 observed_at + timedelta(minutes=30),
                 observed_at + timedelta(hours=2, minutes=30),
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
             return (
                 workspace_page.total,
@@ -1029,6 +1112,7 @@ def test_analytics_service_returns_latest_observation_for_query(
                     observed_at=base,
                     value_numeric=100,
                 ),
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
             await create_observation(
                 session,
@@ -1040,6 +1124,7 @@ def test_analytics_service_returns_latest_observation_for_query(
                     observed_at=base + timedelta(days=1),
                     value_numeric=125,
                 ),
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
             latest = await get_latest_observation(
                 session,
@@ -1048,6 +1133,7 @@ def test_analytics_service_returns_latest_observation_for_query(
                     metric_definition_id=metric.id,
                     campaign_id=campaign.id,
                 ),
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
             return latest.value_numeric if latest else None
 
@@ -1077,6 +1163,7 @@ def test_analytics_service_builds_sparse_historical_series_with_duplicates(
                         observed_at=first_day,
                         value_numeric=value,
                     ),
+                    actor=(await session.get(Organization, workspace.id)).owner_user_id,
                 )
             await create_observation(
                 session,
@@ -1088,6 +1175,7 @@ def test_analytics_service_builds_sparse_historical_series_with_duplicates(
                     observed_at=first_day + timedelta(days=2),
                     value_numeric=25,
                 ),
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
             series = await get_historical_series(
                 session,
@@ -1097,6 +1185,7 @@ def test_analytics_service_builds_sparse_historical_series_with_duplicates(
                     campaign_id=campaign.id,
                 ),
                 aggregation=AnalyticsAggregation.sum,
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
             return tuple(
                 (point.bucket_date, point.value, point.observation_count)
@@ -1129,6 +1218,7 @@ def test_analytics_service_blocks_invalid_numeric_aggregations(
                     aggregation="latest",
                     provider=AnalyticsProviderRef(key="internal"),
                 ),
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
             observed_at = datetime(2026, 8, 29, 12, 0, tzinfo=UTC)
             await create_observation(
@@ -1141,6 +1231,7 @@ def test_analytics_service_blocks_invalid_numeric_aggregations(
                     observed_at=observed_at,
                     value_text="positive",
                 ),
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
             blocked = False
             try:
@@ -1152,6 +1243,7 @@ def test_analytics_service_blocks_invalid_numeric_aggregations(
                         campaign_id=campaign.id,
                     ),
                     aggregation=AnalyticsAggregation.sum,
+                    actor=(await session.get(Organization, workspace.id)).owner_user_id,
                 )
             except AnalyticsRelationshipError:
                 blocked = True
@@ -1163,6 +1255,7 @@ def test_analytics_service_blocks_invalid_numeric_aggregations(
                     campaign_id=campaign.id,
                 ),
                 aggregation=AnalyticsAggregation.count,
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
             latest = await get_historical_series(
                 session,
@@ -1172,6 +1265,7 @@ def test_analytics_service_blocks_invalid_numeric_aggregations(
                     campaign_id=campaign.id,
                 ),
                 aggregation=AnalyticsAggregation.latest,
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
             return blocked, counted.points[0].value, latest.points[0].value
 
@@ -1201,6 +1295,7 @@ def test_analytics_service_blocks_mixed_units_for_numeric_aggregation(
                     value_numeric=10,
                     unit="count",
                 ),
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
             await create_observation(
                 session,
@@ -1213,6 +1308,7 @@ def test_analytics_service_blocks_mixed_units_for_numeric_aggregation(
                     value_numeric=20,
                     unit="plays",
                 ),
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
             blocked = False
             try:
@@ -1224,6 +1320,7 @@ def test_analytics_service_blocks_mixed_units_for_numeric_aggregation(
                         campaign_id=campaign.id,
                     ),
                     aggregation=AnalyticsAggregation.sum,
+                    actor=(await session.get(Organization, workspace.id)).owner_user_id,
                 )
             except AnalyticsRelationshipError:
                 blocked = True
@@ -1235,6 +1332,7 @@ def test_analytics_service_blocks_mixed_units_for_numeric_aggregation(
                     campaign_id=campaign.id,
                 ),
                 aggregation=AnalyticsAggregation.count,
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
             return blocked, counted.points[0].value
 
@@ -1265,6 +1363,7 @@ def test_analytics_service_previous_period_comparison(
                     observed_at=start + timedelta(days=1),
                     value_numeric=50,
                 ),
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
             await create_observation(
                 session,
@@ -1276,6 +1375,7 @@ def test_analytics_service_previous_period_comparison(
                     observed_at=current_start + timedelta(days=1),
                     value_numeric=75,
                 ),
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
             await create_observation(
                 session,
@@ -1287,6 +1387,7 @@ def test_analytics_service_previous_period_comparison(
                     observed_at=current_start + timedelta(days=2),
                     value_numeric=25,
                 ),
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
             comparison = await compare_previous_period(
                 session,
@@ -1298,6 +1399,7 @@ def test_analytics_service_previous_period_comparison(
                     campaign_id=campaign.id,
                 ),
                 aggregation=AnalyticsAggregation.sum,
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
             return (
                 comparison.current_value,
@@ -1337,6 +1439,7 @@ def test_analytics_service_previous_period_handles_edge_cases(
                     campaign_id=campaign.id,
                 ),
                 aggregation=AnalyticsAggregation.sum,
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
             await create_observation(
                 session,
@@ -1348,6 +1451,7 @@ def test_analytics_service_previous_period_handles_edge_cases(
                     observed_at=current_start + timedelta(hours=1),
                     value_numeric=5,
                 ),
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
             no_previous_period = await compare_previous_period(
                 session,
@@ -1359,6 +1463,7 @@ def test_analytics_service_previous_period_handles_edge_cases(
                     campaign_id=campaign.id,
                 ),
                 aggregation=AnalyticsAggregation.sum,
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
             await create_observation(
                 session,
@@ -1370,6 +1475,7 @@ def test_analytics_service_previous_period_handles_edge_cases(
                     observed_at=current_start - timedelta(days=1),
                     value_numeric=0,
                 ),
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
             await create_observation(
                 session,
@@ -1381,6 +1487,7 @@ def test_analytics_service_previous_period_handles_edge_cases(
                     observed_at=current_start + timedelta(days=1),
                     value_numeric=10,
                 ),
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
             zero_denominator = await compare_previous_period(
                 session,
@@ -1392,6 +1499,7 @@ def test_analytics_service_previous_period_handles_edge_cases(
                     campaign_id=campaign.id,
                 ),
                 aggregation=AnalyticsAggregation.sum,
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
             return (
                 no_previous.status.value,
@@ -1431,6 +1539,7 @@ def test_analytics_operations_summarize_campaign_metrics(
                         observed_at=start + timedelta(days=days),
                         value_numeric=value,
                     ),
+                    actor=(await session.get(Organization, workspace.id)).owner_user_id,
                 )
 
             summary = await summarize_campaign_metrics(
@@ -1443,6 +1552,7 @@ def test_analytics_operations_summarize_campaign_metrics(
                     observed_end=start + timedelta(days=2),
                 ),
                 aggregation=AnalyticsAggregation.sum,
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
             metric_value = summary.metrics[0]
             return (
@@ -1483,6 +1593,7 @@ def test_analytics_operations_retrieve_artist_trends_and_latest_values(
                         observed_at=base + timedelta(days=days),
                         value_numeric=value,
                     ),
+                    actor=(await session.get(Organization, workspace.id)).owner_user_id,
                 )
 
             trends = await retrieve_artist_metric_trends(
@@ -1494,6 +1605,7 @@ def test_analytics_operations_retrieve_artist_trends_and_latest_values(
                     metric_key="streams",
                 ),
                 aggregation=AnalyticsAggregation.sum,
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
             latest = await retrieve_latest_metric_values(
                 session,
@@ -1503,6 +1615,7 @@ def test_analytics_operations_retrieve_artist_trends_and_latest_values(
                     object_id=artist_profile.id,
                 ),
                 metric_selectors=(AnalyticsMetricSelector(metric_key="streams"),),
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
             assert latest.values[0].value == Decimal("7.000000")
             return tuple(
@@ -1556,6 +1669,7 @@ def test_analytics_operations_compare_campaigns_and_child_targets(
                     observed_at=datetime(2026, 8, 1, 12, 0, tzinfo=UTC),
                     value_numeric=11,
                 ),
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
             await create_observation(
                 session,
@@ -1567,6 +1681,7 @@ def test_analytics_operations_compare_campaigns_and_child_targets(
                     observed_at=datetime(2026, 8, 1, 12, 30, tzinfo=UTC),
                     value_numeric=13,
                 ),
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
             await create_observation(
                 session,
@@ -1580,6 +1695,7 @@ def test_analytics_operations_compare_campaigns_and_child_targets(
                     observed_at=datetime(2026, 8, 1, 13, 0, tzinfo=UTC),
                     value_numeric=3,
                 ),
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
             await create_observation(
                 session,
@@ -1593,6 +1709,7 @@ def test_analytics_operations_compare_campaigns_and_child_targets(
                     observed_at=datetime(2026, 8, 1, 14, 0, tzinfo=UTC),
                     value_numeric=5,
                 ),
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
             await create_observation(
                 session,
@@ -1606,6 +1723,7 @@ def test_analytics_operations_compare_campaigns_and_child_targets(
                     observed_at=datetime(2026, 8, 1, 15, 0, tzinfo=UTC),
                     value_numeric=7,
                 ),
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
             await create_observation(
                 session,
@@ -1619,6 +1737,7 @@ def test_analytics_operations_compare_campaigns_and_child_targets(
                     observed_at=datetime(2026, 8, 1, 16, 0, tzinfo=UTC),
                     value_numeric=9,
                 ),
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
 
             campaign_comparison = await compare_campaigns(
@@ -1627,6 +1746,7 @@ def test_analytics_operations_compare_campaigns_and_child_targets(
                 (campaign.id, second_campaign.id),
                 metric_selectors=(AnalyticsMetricSelector(metric_key="streams"),),
                 aggregation=AnalyticsAggregation.sum,
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
             goal_comparison = await compare_campaign_goals(
                 session,
@@ -1635,6 +1755,7 @@ def test_analytics_operations_compare_campaigns_and_child_targets(
                 (goal.id, second_goal.id),
                 metric_selectors=(AnalyticsMetricSelector(metric_key="streams"),),
                 aggregation=AnalyticsAggregation.sum,
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
             milestone_comparison = await compare_campaign_milestones(
                 session,
@@ -1643,6 +1764,7 @@ def test_analytics_operations_compare_campaigns_and_child_targets(
                 (milestone.id, second_milestone.id),
                 metric_selectors=(AnalyticsMetricSelector(metric_key="streams"),),
                 aggregation=AnalyticsAggregation.sum,
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
             return (
                 tuple(
@@ -1698,6 +1820,7 @@ def test_analytics_operations_provider_date_range_and_previous_changes(
                         display_name="Spotify",
                     ),
                 ),
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
             current_start = datetime(2026, 8, 8, 0, 0, tzinfo=UTC)
             for metric, days, value in (
@@ -1717,6 +1840,7 @@ def test_analytics_operations_provider_date_range_and_previous_changes(
                         observed_at=current_start + timedelta(days=days),
                         value_numeric=value,
                     ),
+                    actor=(await session.get(Organization, workspace.id)).owner_user_id,
                 )
 
             provider_result = await retrieve_provider_analytics(
@@ -1728,6 +1852,7 @@ def test_analytics_operations_provider_date_range_and_previous_changes(
                     object_id=campaign.id,
                 ),
                 aggregation=AnalyticsAggregation.sum,
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
             date_result = await retrieve_analytics_date_range(
                 session,
@@ -1742,6 +1867,7 @@ def test_analytics_operations_provider_date_range_and_previous_changes(
                 ),
                 metric_selectors=(AnalyticsMetricSelector(metric_key="streams"),),
                 aggregation=AnalyticsAggregation.sum,
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
             previous_result = await retrieve_previous_period_changes(
                 session,
@@ -1754,6 +1880,7 @@ def test_analytics_operations_provider_date_range_and_previous_changes(
                 ),
                 metric_selectors=(AnalyticsMetricSelector(metric_key="streams"),),
                 aggregation=AnalyticsAggregation.sum,
+                actor=(await session.get(Organization, workspace.id)).owner_user_id,
             )
             return (
                 (
@@ -1804,6 +1931,7 @@ def test_analytics_operations_reject_cross_workspace_child_targets(
                     metric_selectors=(
                         AnalyticsMetricSelector(metric_definition_id=metric.id),
                     ),
+                    actor=(await session.get(Organization, workspace.id)).owner_user_id,
                 )
             except AnalyticsNotFoundError:
                 blocked = True

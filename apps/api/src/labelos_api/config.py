@@ -60,6 +60,16 @@ class Settings(DatabaseSettings):
     publishing_worker_batch_size: int = Field(default=25, ge=1, le=1000)
     publishing_worker_lease_seconds: int = Field(default=120, ge=1, le=3600)
     publishing_worker_timeout_seconds: int = Field(default=300, ge=1, le=3600)
+    analytics_fixtures_enabled: bool = False
+    analytics_execution_enabled: bool = False
+    analytics_worker_workspace_id: UUID | None = None
+    analytics_worker_batch_size: int = Field(default=25, ge=1, le=100)
+    analytics_worker_lease_seconds: int = Field(default=60, ge=5, le=300)
+    analytics_worker_provider: Literal["fixture", "youtube"] = "fixture"
+    analytics_youtube_enabled: bool = False
+    analytics_youtube_policy_ref: str | None = Field(default=None, max_length=160)
+    analytics_retention_enabled: bool = False
+    analytics_worker_runtime: Literal["local-cli", "cloud-run-job"] = "local-cli"
 
     @field_validator("musicbrainz_base_url")
     @classmethod
@@ -209,7 +219,7 @@ def get_settings() -> Settings:
     scheduling_settings = {
         name: os.environ[name.upper()]
         for name in Settings.model_fields
-        if name.startswith(("scheduling_", "publishing_"))
+        if name.startswith(("scheduling_", "publishing_", "analytics_"))
         and name.upper() in os.environ
     }
     return Settings(

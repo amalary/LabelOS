@@ -39,7 +39,23 @@ export type AnalyticsProvider = {
 export type AnalyticsTargetType = "workspace" | "artist_profile" | "campaign" | "campaign_object";
 export type AnalyticsCampaignObjectType = "goal" | "milestone" | (string & {});
 
+export type AnalyticsMetricContract = {
+  schema_version: 1;
+  measurement_kind: "snapshot" | "interval" | "event";
+  canonical_unit: string;
+  precision: number;
+  allowed_target_types: AnalyticsTargetType[];
+  aggregations: AnalyticsAggregation[];
+  dimensions: Record<
+    string,
+    { value_type: "string" | "integer" | "boolean"; allowed_values: (string | number | boolean)[] }
+  >;
+  dimensional_grain: string[];
+};
+
 export type AnalyticsMetricDefinition = {
+  contract_version?: number;
+  contract?: AnalyticsMetricContract | null;
   id: string;
   workspace_id: string;
   provider: AnalyticsProvider;
@@ -63,6 +79,17 @@ export type AnalyticsProvidersList = {
 };
 
 export type AnalyticsObservation = {
+  value_status?: "known" | "unknown" | "unavailable";
+  source_binding?: string | null;
+  period_end?: string | null;
+  canonicalization_version?: number | null;
+  sample_key?: string | null;
+  content_hash?: string | null;
+  revision?: number;
+  is_current?: boolean;
+  supersedes_id?: string | null;
+  correction_reason?: string | null;
+  corrected_by_id?: string | null;
   id: string;
   workspace_id: string;
   metric_definition_id: string;

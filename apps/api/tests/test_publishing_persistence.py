@@ -481,7 +481,7 @@ def test_migration_round_trip(postgres_test_engine):
             str(Path(__file__).resolve().parents[3] / "packages/database/alembic.ini")
         )
     )
-    assert scripts.get_heads() == ["202610270200"]
+    assert scripts.get_heads() == ["202611060400"]
     projection = scripts.get_revision("202609170500")
     assert projection.down_revision == "202609170400"
     invalidation = scripts.get_revision("202609170400")
@@ -497,9 +497,10 @@ def test_migration_round_trip(postgres_test_engine):
     assert foundation.down_revision == "202609152100"
 
     def check(connection):
+        from analytics_migrations import upgrade
+
+        upgrade(connection)
         with Operations.context(MigrationContext.configure(connection)):
-            for rev in reversed(list(scripts.walk_revisions())):
-                rev.module.upgrade()
             projection.module.downgrade()
             invalidation.module.downgrade()
             recovery.module.downgrade()

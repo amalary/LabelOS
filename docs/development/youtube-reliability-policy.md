@@ -1,5 +1,11 @@
 # YouTube A&R reliability and lifecycle review
 
+Public counter ingestion now has a separately gated implementation and retention
+proposal: [analytics policy](../analytics/youtube-ingestion-policy.md) and
+[readiness report](../analytics/youtube-ingestion-readiness.md). The research UI
+and generic analytics writes retain the restrictions described here. The new
+worker exception is disabled by default and has no production policy approval.
+
 Historical provider-layer review. The implemented scouting shortlist and current
 local acceptance results are documented in [the checklist follow-up](scouting-checklist-closeout-2026-10-27.txt).
 

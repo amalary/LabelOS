@@ -21,7 +21,7 @@ from labelos_api.realtime.events import (
     presence_payload,
     realtime_channel,
 )
-from labelos_api.realtime.security import has_active_membership
+from labelos_api.realtime.security import can_view_analytics, has_active_membership
 
 router = APIRouter(prefix="/realtime", tags=["realtime"])
 logger = logging.getLogger("labelos_api.realtime")
@@ -116,6 +116,12 @@ async def organization_events(
                         )
                         loops_since_membership_check = 0
 
+                    # Resolve persisted capability for every batch, including replay.
+                    analytics_allowed = True
+                    if any(event.type.startswith("analytics.") for event in events):
+                        analytics_allowed = await can_view_analytics(
+                            session, context, organization_id
+                        )
                     # Release the connection before yielding or sleeping.
                     await session.commit()
                 if not has_membership:
@@ -126,6 +132,9 @@ async def organization_events(
                     break
                 for event in events:
                     cursor = event.id
+                    if event.type.startswith("analytics.") and not analytics_allowed:
+                        # Advance without exposing restricted metadata.
+                        continue
                     yield _sse("message", event.model_dump(mode="json"))
 
                 if loops_since_keepalive * POLL_INTERVAL_SECONDS >= KEEPALIVE_SECONDS:

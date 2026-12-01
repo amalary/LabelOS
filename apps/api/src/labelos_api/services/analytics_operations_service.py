@@ -8,7 +8,7 @@ from uuid import UUID
 from labelos_database.models import AnalyticsMetricValueType, AnalyticsObservation
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from labelos_api.authorization import AuthorizationActorInput
+from labelos_api.authorization import AuthorizationActorInput, Capability
 from labelos_api.services.analytics_service import (
     AnalyticsAggregation,
     AnalyticsHistoricalSeries,
@@ -18,7 +18,10 @@ from labelos_api.services.analytics_service import (
     _aggregate_observations,
     _list_observations_for_query,
     _normalize_aggregation,
+    _require_capability,
     _require_numeric_aggregation_context,
+    _validate_contract_query,
+    _validate_observation_query_scope,
     compare_previous_period,
     get_historical_series,
     get_latest_observation,
@@ -314,12 +317,16 @@ async def _resolve_metric_selectors(
                     actor=actor,
                 )
                 definitions_by_key = {
-                    (definition.provider.key, definition.key): definition
+                    (
+                        definition.provider.key,
+                        definition.key,
+                        definition.contract_version,
+                    ): definition
                     for definition in definitions
                 }
             resolved.extend(
                 AnalyticsMetricSelector(metric_definition_id=definition.id)
-                for (provider_key, _metric_key), definition in (
+                for (provider_key, _metric_key, _version), definition in (
                     definitions_by_key.items()
                 )
                 if (
@@ -343,12 +350,20 @@ async def _resolve_metric_selectors(
                 actor=actor,
             )
             definitions_by_key = {
-                (definition.provider.key, definition.key): definition
+                (
+                    definition.provider.key,
+                    definition.key,
+                    definition.contract_version,
+                ): definition
                 for definition in definitions
             }
         matches = [
             definition
-            for (provider_key, metric_key), definition in definitions_by_key.items()
+            for (
+                provider_key,
+                metric_key,
+                _version,
+            ), definition in definitions_by_key.items()
             if metric_key == selector.metric_key
             and (selector.provider_key is None or provider_key == selector.provider_key)
             and (
@@ -377,6 +392,12 @@ async def _aggregate_target_metrics(
     aggregation: AnalyticsAggregation | str | None = None,
     actor: AuthorizationActorInput | None = None,
 ) -> tuple[AnalyticsAggregatedMetricValue, ...]:
+    await _require_capability(
+        session,
+        actor=actor,
+        workspace_id=workspace_id,
+        capability=Capability.analytics_view,
+    )
     _validate_date_range(date_range)
     resolved_selectors = await _resolve_metric_selectors(
         session,
@@ -391,6 +412,7 @@ async def _aggregate_target_metrics(
             selector=selector,
             date_range=date_range,
         )
+        await _validate_observation_query_scope(session, workspace_id, query)
         page = await _list_observations_for_query(
             session,
             workspace_id,
@@ -405,6 +427,17 @@ async def _aggregate_target_metrics(
             aggregation,
             fallback=latest.metric_definition.aggregation,
         )
+        await _validate_contract_query(
+            session,
+            workspace_id,
+            query,
+            latest.metric_definition,
+            normalized_aggregation,
+        )
+        if page.total > len(page.observations):
+            raise AnalyticsRelationshipError(
+                "Reporting range exceeds the supported observation limit"
+            )
         _require_numeric_aggregation_context(page.observations, normalized_aggregation)
         values.append(
             _series_metric_value(
@@ -624,6 +657,12 @@ async def retrieve_latest_metric_values(
     date_range: AnalyticsDateRange | None = None,
     actor: AuthorizationActorInput | None = None,
 ) -> LatestMetricValuesResult:
+    await _require_capability(
+        session,
+        actor=actor,
+        workspace_id=workspace_id,
+        capability=Capability.analytics_view,
+    )
     _validate_date_range(date_range)
     resolved_selectors = await _resolve_metric_selectors(
         session,

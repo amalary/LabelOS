@@ -2649,6 +2649,7 @@ def test_label_owned_resources_define_organization_boundary() -> None:
         foreign_key_deletions = {
             foreign_key.parent.name: foreign_key.ondelete
             for foreign_key in table.foreign_keys
+            if len(foreign_key.constraint.columns) == 1
         }
 
         assert "organization_id" in table.columns
@@ -2687,6 +2688,7 @@ def test_analytics_objects_define_canonical_time_series_contract() -> None:
     observation_foreign_key_deletions = {
         foreign_key.parent.name: foreign_key.ondelete
         for foreign_key in observation_table.foreign_keys
+        if len(foreign_key.constraint.columns) == 1
     }
 
     assert "organization_id" in provider_table.columns
@@ -2746,4 +2748,11 @@ def test_analytics_objects_define_canonical_time_series_contract() -> None:
         "provider_id": "CASCADE",
         "artist_profile_id": "CASCADE",
         "campaign_id": "CASCADE",
+        "supersedes_id": None,
+        "corrected_by_id": None,
     }
+    assert {
+        "fk_analytics_observation_metric_owner",
+        "fk_analytics_observation_provider_owner",
+        "uq_analytics_sample_revision",
+    } <= observation_constraints

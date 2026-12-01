@@ -249,6 +249,7 @@ def test_youtube_analytics_retention_is_blocked(sessionmaker):
                     value_type="integer",
                     provider=AnalyticsProviderRef(key="youtube"),
                 ),
+                actor=workspace.owner_user_id,
             )
             payload = AnalyticsObservationCreate(
                 metric_definition_id=metric.id,
@@ -257,9 +258,13 @@ def test_youtube_analytics_retention_is_blocked(sessionmaker):
                 value_numeric=100,
             )
             with pytest.raises(AnalyticsRelationshipError, match="display-only"):
-                await create_observation(session, workspace.id, payload)
+                await create_observation(
+                    session, workspace.id, payload, actor=workspace.owner_user_id
+                )
             with pytest.raises(AnalyticsBulkIngestionError):
-                await ingest_observations_bulk(session, workspace.id, [payload])
+                await ingest_observations_bulk(
+                    session, workspace.id, [payload], actor=workspace.owner_user_id
+                )
 
     asyncio.run(run())
 

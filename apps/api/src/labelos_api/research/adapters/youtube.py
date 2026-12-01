@@ -51,11 +51,13 @@ class YouTubeAdapter(HTTPAdapter):
     # Assigned only by the authorized research service. Adapter contract callers
     # retain the original single-attempt behavior unless a budget is injected.
     quota = None
+    # Durable ingestion owns retries; the interactive research default stays two.
+    channel_attempts = 2
 
     async def get(self, path, params, credentials):
         if self.quota is None:
             return await super().get(path, params, credentials)
-        attempts = 1 if path == "search" else 2
+        attempts = 1 if path == "search" else self.channel_attempts
         for attempt in range(attempts):
             # A rejected reservation must not itself extend the cooldown.
             await self.quota.reserve(path)

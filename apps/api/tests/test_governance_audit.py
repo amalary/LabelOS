@@ -254,16 +254,11 @@ def test_postgres_checkpoint_compare_and_swap(postgres_test_engine):
 
 
 def test_postgres_governance_behavior_on_full_migration_chain(postgres_test_engine):
-    scripts = migration_scripts()
-
-    def migrate(connection):
-        with Operations.context(MigrationContext.configure(connection)):
-            for revision in reversed(list(scripts.walk_revisions())):
-                revision.module.upgrade()
+    from analytics_migrations import upgrade
 
     async def prepare():
         async with postgres_test_engine.begin() as connection:
-            await connection.run_sync(migrate)
+            await connection.run_sync(upgrade)
         # create_all only checks existing tables here; all governance DDL and
         # triggers came from migrations, not metadata-created test fixtures.
         return await prepare_governance_db(postgres_test_engine)

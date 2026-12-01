@@ -5,9 +5,12 @@ from decimal import Decimal
 from uuid import UUID
 
 from labelos_database.models import (
+    AnalyticsConnection,
     AnalyticsMetricDefinition,
     AnalyticsObservation,
+    AnalyticsObservationRetention,
     AnalyticsProvider,
+    AnalyticsYouTubeBinding,
     Artist,
     ArtistProfile,
     Campaign,
@@ -15,7 +18,7 @@ from labelos_database.models import (
     CampaignMilestone,
     MarketingContentItem,
 )
-from sqlalchemy import Select, distinct, func, select
+from sqlalchemy import Select, distinct, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -26,6 +29,40 @@ def _observation_load_options():
         selectinload(AnalyticsObservation.provider),
         selectinload(AnalyticsObservation.campaign),
     )
+
+
+def visible_observation():
+    """Fail closed for YouTube even if the independent purge job is delayed."""
+    youtube = (
+        select(AnalyticsProvider.id)
+        .where(
+            AnalyticsProvider.id == AnalyticsObservation.provider_id,
+            func.lower(AnalyticsProvider.key) == "youtube",
+        )
+        .exists()
+    )
+    retained = (
+        select(AnalyticsObservationRetention.observation_id)
+        .join(
+            AnalyticsConnection,
+            AnalyticsConnection.id == AnalyticsObservationRetention.connection_id,
+        )
+        .join(
+            AnalyticsYouTubeBinding,
+            AnalyticsYouTubeBinding.connection_id == AnalyticsConnection.id,
+        )
+        .where(
+            AnalyticsObservationRetention.observation_id == AnalyticsObservation.id,
+            AnalyticsObservationRetention.organization_id
+            == AnalyticsObservation.organization_id,
+            AnalyticsObservationRetention.expires_at > func.now(),
+            AnalyticsYouTubeBinding.expires_at > func.now(),
+            AnalyticsYouTubeBinding.channel_id.is_not(None),
+            AnalyticsConnection.state != "revoked",
+        )
+        .exists()
+    )
+    return or_(~youtube, retained)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -79,7 +116,9 @@ def _filtered_observations_statement(
     observed_before: datetime | None = None,
 ) -> Select:
     statement = select(AnalyticsObservation).where(
-        AnalyticsObservation.organization_id == workspace_id
+        AnalyticsObservation.organization_id == workspace_id,
+        AnalyticsObservation.is_current.is_(True),
+        visible_observation(),
     )
     if metric_definition_id is not None:
         statement = statement.where(
@@ -222,6 +261,8 @@ async def get_metric_definition_by_key(
     workspace_id: UUID,
     provider_id: UUID,
     key: str,
+    *,
+    contract_version: int = 0,
 ) -> AnalyticsMetricDefinition | None:
     return await session.scalar(
         select(AnalyticsMetricDefinition)
@@ -229,6 +270,7 @@ async def get_metric_definition_by_key(
         .where(AnalyticsMetricDefinition.organization_id == workspace_id)
         .where(AnalyticsMetricDefinition.provider_id == provider_id)
         .where(AnalyticsMetricDefinition.key == key)
+        .where(AnalyticsMetricDefinition.contract_version == contract_version)
     )
 
 
@@ -463,7 +505,12 @@ async def aggregate_numeric_series(
         observed_end=observed_end,
         observed_before=observed_before,
     ).subquery()
-    bucket = func.date(base.c.observed_at)
+    instant = (
+        func.timezone("UTC", base.c.observed_at)
+        if session.bind.dialect.name == "postgresql"
+        else base.c.observed_at
+    )
+    bucket = func.date(instant)
     rows = await session.execute(
         select(
             bucket,

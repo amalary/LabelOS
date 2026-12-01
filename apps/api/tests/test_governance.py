@@ -462,7 +462,15 @@ def test_migration_roundtrip_and_schema_parity(database_test_engine):
     assert quota.down_revision == audit.revision
     shortlist = scripts.get_revision("202610270200")
     assert shortlist.down_revision == quota.revision
-    assert scripts.get_current_head() == shortlist.revision
+    contracts = scripts.get_revision("202611060100")
+    integrity = scripts.get_revision("202611060200")
+    assert contracts.down_revision == shortlist.revision
+    assert integrity.down_revision == contracts.revision
+    ingestion = scripts.get_revision("202611060300")
+    retention = scripts.get_revision("202611060400")
+    assert ingestion.down_revision == integrity.revision
+    assert retention.down_revision == ingestion.revision
+    assert scripts.get_current_head() == retention.revision
     assert revision.module.guard_statements("postgresql") == guard_statements(
         "postgresql", versioning=False, collection_tracking=False
     )
@@ -478,6 +486,25 @@ def test_migration_roundtrip_and_schema_parity(database_test_engine):
     def check(conn):
         Base.metadata.create_all(conn)
         seed_system_roles_and_capabilities(conn)
+        # This is a historical governance-only roundtrip. Model-created fixtures
+        # also include later analytics ownership FKs, which must not be present
+        # when exercising a downgrade from the 202610130100 schema. Restore them
+        # afterwards; full current-schema upgrades are tested separately.
+        later_constraints = {
+            "analytics_metric_definitions": "fk_analytics_metric_provider_owner",
+            "analytics_observations": "fk_analytics_observation_provider_owner",
+        }
+        # Empty post-governance sidecars must not reference historical tables
+        # while this test exercises their original downgrade/upgrade contract.
+        later_tables = [
+            Base.metadata.tables["analytics_governed_runs"],
+            Base.metadata.tables["analytics_youtube_bindings"],
+        ]
+        for table in later_tables:
+            table.drop(conn)
+        if conn.dialect.name == "postgresql":
+            for table, name in later_constraints.items():
+                conn.execute(text(f"ALTER TABLE {table} DROP CONSTRAINT {name}"))
         with Operations.context(MigrationContext.configure(conn)):
             audit.module.downgrade()
             provenance.module.downgrade()
@@ -537,6 +564,17 @@ def test_migration_roundtrip_and_schema_parity(database_test_engine):
             tracking.module.upgrade()
             provenance.module.upgrade()
             audit.module.upgrade()
+            if conn.dialect.name == "postgresql":
+                for table, name in later_constraints.items():
+                    conn.execute(
+                        text(
+                            f"ALTER TABLE {table} ADD CONSTRAINT {name} "
+                            "FOREIGN KEY (provider_id, organization_id) "
+                            "REFERENCES analytics_providers (id, organization_id)"
+                        )
+                    )
+            for table in later_tables:
+                table.create(conn)
 
     async def run():
         async with database_test_engine.begin() as conn:

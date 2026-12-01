@@ -10,7 +10,7 @@ from labelos_database.models import (
     AnalyticsMetricValueType,
     AnalyticsObservation,
 )
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
 
 from labelos_api.auth import CurrentUserContext, SessionDep, get_current_user_context
 from labelos_api.services import analytics_service
@@ -30,7 +30,17 @@ from labelos_api.services.analytics_service import (
     AnalyticsRelationshipError,
 )
 
-router = APIRouter(prefix="/workspaces", tags=["analytics"])
+
+def private_analytics_response(response: Response):
+    # Bounded provider retention must not become an unbounded HTTP cache copy.
+    response.headers["Cache-Control"] = "no-store"
+
+
+router = APIRouter(
+    prefix="/workspaces",
+    tags=["analytics"],
+    dependencies=[Depends(private_analytics_response)],
+)
 
 
 class AnalyticsProviderRefRequest(BaseModel):
@@ -44,6 +54,8 @@ class AnalyticsProviderRefRequest(BaseModel):
 
 
 class AnalyticsMetricDefinitionCreateRequest(BaseModel):
+    contract_version: int = Field(default=0, ge=0)
+    contract: dict[str, Any] | None = None
     model_config = ConfigDict(extra="forbid")
 
     key: str = Field(min_length=1, max_length=160)
@@ -69,6 +81,8 @@ class AnalyticsProviderResponse(BaseModel):
 
 
 class AnalyticsMetricDefinitionResponse(BaseModel):
+    contract_version: int
+    contract: dict[str, Any] | None
     id: UUID
     workspace_id: UUID
     provider: AnalyticsProviderResponse
@@ -92,6 +106,9 @@ class AnalyticsProvidersListResponse(BaseModel):
 
 
 class AnalyticsObservationCreateRequest(BaseModel):
+    source_binding: str | None = Field(default=None, min_length=1, max_length=255)
+    period_end: datetime | None = None
+    value_status: str = "known"
     model_config = ConfigDict(extra="forbid")
 
     metric_definition_id: UUID
@@ -104,7 +121,7 @@ class AnalyticsObservationCreateRequest(BaseModel):
     campaign_object_id: UUID | None = None
     value_numeric: Decimal | int | float | str | None = None
     value_text: str | None = Field(default=None, max_length=1000)
-    value_boolean: bool | None = None
+    value_boolean: StrictBool | None = None
     value_json: dict[str, Any] | None = None
     unit: str | None = Field(default=None, max_length=80)
     source_record_id: str | None = Field(default=None, max_length=255)
@@ -112,8 +129,26 @@ class AnalyticsObservationCreateRequest(BaseModel):
     dimensions: dict[str, Any] | None = None
     metadata: dict[str, Any] | None = None
 
+    @field_validator("value_numeric", mode="before")
+    @classmethod
+    def reject_boolean_numeric(cls, value):
+        if isinstance(value, bool):
+            raise ValueError("A boolean is not a numeric measurement")
+        return value
+
 
 class AnalyticsObservationResponse(BaseModel):
+    source_binding: str | None
+    period_end: datetime | None
+    value_status: str
+    canonicalization_version: int | None
+    sample_key: str | None
+    content_hash: str | None
+    revision: int
+    is_current: bool
+    supersedes_id: UUID | None
+    correction_reason: str | None
+    corrected_by_id: UUID | None
     id: UUID
     workspace_id: UUID
     metric_definition_id: UUID
@@ -291,6 +326,8 @@ def _metric_definition_response(
     metric_definition: AnalyticsMetricDefinition,
 ) -> AnalyticsMetricDefinitionResponse:
     return AnalyticsMetricDefinitionResponse(
+        contract_version=metric_definition.contract_version,
+        contract=metric_definition.contract,
         id=metric_definition.id,
         workspace_id=metric_definition.organization_id,
         provider=_provider_response(metric_definition.provider),
@@ -325,6 +362,22 @@ def _observation_response(
 ) -> AnalyticsObservationResponse:
     campaign = observation.__dict__.get("campaign")
     return AnalyticsObservationResponse(
+        **{
+            key: getattr(observation, key)
+            for key in (
+                "source_binding",
+                "period_end",
+                "value_status",
+                "canonicalization_version",
+                "sample_key",
+                "content_hash",
+                "revision",
+                "is_current",
+                "supersedes_id",
+                "correction_reason",
+                "corrected_by_id",
+            )
+        },
         id=observation.id,
         workspace_id=observation.organization_id,
         metric_definition_id=observation.metric_definition_id,
@@ -507,6 +560,7 @@ async def create_metric_definition(
             actor=context,
         )
     except (
+        AnalyticsIdempotencyConflictError,
         AnalyticsNotFoundError,
         AnalyticsRelationshipError,
         AnalyticsAuthorizationError,
@@ -725,12 +779,15 @@ async def create_observation(
     context: Annotated[CurrentUserContext, Depends(get_current_user_context)],
 ) -> AnalyticsObservationResponse:
     try:
-        result = await analytics_service.create_observation_result(
+        batch = await analytics_service.ingest_observations_uncommitted(
             session,
             workspace_id,
-            AnalyticsObservationCreate(**payload.model_dump()),
+            [AnalyticsObservationCreate(**payload.model_dump())],
             actor=context,
+            single_event=True,
         )
+        await session.commit()
+        result = batch.results[0]
     except (
         AnalyticsNotFoundError,
         AnalyticsRelationshipError,
@@ -756,7 +813,7 @@ async def create_observations_bulk(
     context: Annotated[CurrentUserContext, Depends(get_current_user_context)],
 ) -> AnalyticsBulkObservationsResponse | JSONResponse:
     try:
-        result = await analytics_service.ingest_observations_bulk(
+        result = await analytics_service.ingest_observations_uncommitted(
             session,
             workspace_id,
             [
@@ -765,6 +822,7 @@ async def create_observations_bulk(
             ],
             actor=context,
         )
+        await session.commit()
     except AnalyticsBulkIngestionError as exc:
         return _bulk_service_error(exc)
     except (
@@ -777,3 +835,67 @@ async def create_observations_bulk(
     if result.created_count == 0:
         response.status_code = status.HTTP_200_OK
     return _bulk_observations_response(result)
+
+
+class AnalyticsCorrectionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_revision: int = Field(ge=1)
+    reason: str = Field(min_length=1, max_length=1000)
+    idempotency_key: str = Field(min_length=1, max_length=255)
+    replacement: AnalyticsObservationCreateRequest
+
+
+@router.post(
+    "/{workspace_id}/analytics/observations/{observation_id}/corrections",
+    response_model=AnalyticsObservationResponse,
+    status_code=201,
+)
+async def correct_observation(
+    workspace_id: UUID,
+    observation_id: UUID,
+    payload: AnalyticsCorrectionRequest,
+    response: Response,
+    session: SessionDep,
+    context: Annotated[CurrentUserContext, Depends(get_current_user_context)],
+):
+    try:
+        result = await analytics_service.correct_observation_uncommitted(
+            session,
+            workspace_id,
+            observation_id,
+            expected_revision=payload.expected_revision,
+            reason=payload.reason,
+            idempotency_key=payload.idempotency_key,
+            replacement=AnalyticsObservationCreate(**payload.replacement.model_dump()),
+            actor=context,
+        )
+        await session.commit()
+    except (
+        AnalyticsNotFoundError,
+        AnalyticsRelationshipError,
+        AnalyticsIdempotencyConflictError,
+        AnalyticsAuthorizationError,
+    ) as exc:
+        _service_error(exc)
+    if not result.created:
+        response.status_code = 200
+    return _observation_response(result.observation)
+
+
+@router.get(
+    "/{workspace_id}/analytics/observations/{observation_id}/history",
+    response_model=list[AnalyticsObservationResponse],
+)
+async def observation_history(
+    workspace_id: UUID,
+    observation_id: UUID,
+    session: SessionDep,
+    context: Annotated[CurrentUserContext, Depends(get_current_user_context)],
+):
+    try:
+        rows = await analytics_service.observation_history(
+            session, workspace_id, observation_id, actor=context
+        )
+    except (AnalyticsNotFoundError, AnalyticsAuthorizationError) as exc:
+        _service_error(exc)
+    return [_observation_response(row) for row in rows]

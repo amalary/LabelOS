@@ -63,6 +63,7 @@ class RealtimeEventType(StrEnum):
     campaign_milestone_completed = "campaign.milestone_completed"
     analytics_observation_created = "analytics.observation.created"
     analytics_observations_ingested = "analytics.observations.ingested"
+    analytics_observations_expired = "analytics.observations.expired"
     marketing_scheduling_job_activated = "marketing.scheduling_job.activated"
     marketing_scheduling_job_claimed = "marketing.scheduling_job.claimed"
     marketing_scheduling_job_handed_off = "marketing.scheduling_job.handed_off"

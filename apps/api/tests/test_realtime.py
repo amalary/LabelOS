@@ -350,6 +350,96 @@ def test_realtime_event_cursor_is_organization_scoped(
     assert asyncio.run(publish_and_read()) == [RealtimeEventType.release_updated.value]
 
 
+def test_analytics_replay_filters_restricted_details_and_rechecks_capability(
+    realtime_client,
+    monkeypatch,
+):
+    client, sessions, seeded = realtime_client
+    _set_context(client, seeded)
+    monkeypatch.setattr(realtime, "POLL_INTERVAL_SECONDS", 0)
+
+    async def run():
+        context = await client.app.dependency_overrides[get_current_user_context]()
+        async with sessions() as other:
+            first = await RealtimePublisher(other).publish(
+                organization_id=seeded.organization_id,
+                actor=None,
+                event_type=RealtimeEventType.artist_updated,
+            )
+            await RealtimePublisher(other).publish(
+                organization_id=seeded.organization_id,
+                actor=None,
+                event_type=RealtimeEventType.analytics_observation_created,
+                payload={"restricted": "metric-secret"},
+            )
+            await other.commit()
+            first_id = first.id
+        async with sessions() as session:
+            context = CurrentUserContext(
+                user=await session.get(User, seeded.user_id),
+                principal=context.principal,
+                memberships=context.memberships,
+            )
+            response = await realtime.organization_events(
+                seeded.organization_id, session, context, first_id
+            )
+            stream = response.body_iterator
+            await anext(stream)
+            assert "metric-secret" in await anext(stream)  # authorized replay
+            assert "presence.joined" in await anext(stream)
+            async with sessions() as other:
+                # Persist a denial; the stream must not trust the old auth context.
+                await other.execute(
+                    update(OrganizationMembership)
+                    .where(OrganizationMembership.user_id == seeded.user_id)
+                    .values(
+                        role=MembershipRole.guest,
+                        workspace_permission="guest",
+                        department_access=[],
+                    )
+                )
+                await RealtimePublisher(other).publish(
+                    organization_id=seeded.organization_id,
+                    actor=None,
+                    event_type=RealtimeEventType.analytics_observation_created,
+                    payload={"restricted": "must-not-leak"},
+                )
+                public = await RealtimePublisher(other).publish(
+                    organization_id=seeded.organization_id,
+                    actor=None,
+                    event_type=RealtimeEventType.artist_updated,
+                    payload={"public": "visible"},
+                )
+                await other.commit()
+                public_id = public.id
+            event = await anext(stream)
+            assert "visible" in event and "must-not-leak" not in event
+            await stream.aclose()
+        # Reconnect from before the restricted event still applies the denial.
+        async with sessions() as session:
+            context = CurrentUserContext(
+                user=await session.get(User, seeded.user_id),
+                principal=context.principal,
+                memberships=context.memberships,
+            )
+            response = await realtime.organization_events(
+                seeded.organization_id, session, context, first_id
+            )
+            stream = response.body_iterator
+            await anext(stream)
+            frames = []
+            while True:
+                frame = await anext(stream)
+                frames.append(frame)
+                if str(public_id) in frame:
+                    break
+            assert "metric-secret" not in "".join(frames)
+            assert "must-not-leak" not in "".join(frames)
+            await stream.aclose()
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("revoke_membership", [False, True])
 def test_stream_releases_connection_before_yielding_and_sleeping(
     realtime_client,

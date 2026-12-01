@@ -1531,6 +1531,8 @@ def test_analytics_openapi_contract_exposes_stable_response_fields(
         "updated_at",
     }
     assert set(metric_schema["properties"]) == {
+        "contract_version",
+        "contract",
         "id",
         "workspace_id",
         "provider",
@@ -1545,6 +1547,17 @@ def test_analytics_openapi_contract_exposes_stable_response_fields(
         "updated_at",
     }
     assert set(observation_schema["properties"]) == {
+        "source_binding",
+        "period_end",
+        "value_status",
+        "canonicalization_version",
+        "sample_key",
+        "content_hash",
+        "revision",
+        "is_current",
+        "supersedes_id",
+        "correction_reason",
+        "corrected_by_id",
         "id",
         "workspace_id",
         "metric_definition_id",
@@ -1577,3 +1590,62 @@ def test_analytics_openapi_contract_exposes_stable_response_fields(
         "limit",
         "offset",
     }
+
+
+def test_contract_api_corrections_preserve_statuses_and_decimal_fields(
+    analytics_client,
+):
+    client, _sessions, seeded = analytics_client
+    from test_metric_contracts import contract
+
+    base = f"/api/v1/workspaces/{seeded.workspace_id}/analytics"
+    _set_context(client, seeded)
+    metric_payload = {
+        "key": "contract-counter",
+        "display_name": "Counter",
+        "value_type": "integer",
+        "default_unit": "count",
+        "aggregation": "latest",
+        "provider": {"key": "internal"},
+        "contract_version": 1,
+        "contract": contract(),
+    }
+    registered = client.post(f"{base}/metric-definitions", json=metric_payload)
+    assert registered.status_code == 201
+    mismatch = client.post(
+        f"{base}/metric-definitions", json=metric_payload | {"value_type": "decimal"}
+    )
+    assert mismatch.status_code == 409
+    request = {
+        "metric_definition_id": registered.json()["id"],
+        "target_type": "workspace",
+        "observed_at": "2026-11-06T01:00:00Z",
+        "value_numeric": "10",
+        "source_binding": "counter:123",
+        "idempotency_key": "counter-delivery",
+    }
+    first = client.post(f"{base}/observations", json=request)
+    assert first.status_code == 201 and first.json()["value_numeric"] == "10.000000"
+    assert client.post(f"{base}/observations", json=request).status_code == 200
+    correction = {
+        "expected_revision": 1,
+        "reason": "Corrected provider count",
+        "idempotency_key": "correction",
+        "replacement": request | {"value_numeric": 12},
+    }
+    url = f"{base}/observations/{first.json()['id']}/corrections"
+    revised = client.post(url, json=correction)
+    assert revised.status_code == 201 and revised.json()["value_numeric"] == "12.000000"
+    assert revised.json()["corrected_by_id"] == str(seeded.owner_user_id)
+    assert client.post(url, json=correction).status_code == 200
+    assert (
+        client.post(url, json=correction | {"idempotency_key": "competing"}).status_code
+        == 409
+    )
+    history = client.get(f"{base}/observations/{first.json()['id']}/history")
+    assert history.status_code == 200 and len(history.json()) == 2
+    current = client.get(f"{base}/observations")
+    assert (
+        current.json()["total"] == 1
+        and current.json()["observations"][0]["revision"] == 2
+    )

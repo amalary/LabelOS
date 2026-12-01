@@ -7,6 +7,28 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from labelos_api.auth import CurrentUserContext
+from labelos_api.authorization import (
+    AuthorizationResource,
+    Capability,
+    ResourceKind,
+    authorization_service,
+)
+
+
+async def can_view_analytics(session, context, organization_id):
+    decision = await authorization_service.decide_capability(
+        session,
+        actor=context,
+        workspace=organization_id,
+        capability=Capability.analytics_view,
+        resource=AuthorizationResource(
+            kind=ResourceKind.analytics,
+            id=organization_id,
+            workspace_id=organization_id,
+            department="analytics",
+        ),
+    )
+    return decision.allowed
 
 
 async def has_active_membership(
